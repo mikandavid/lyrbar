@@ -17,6 +17,13 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
 
     private let statusClipView = PassthroughClipView()
     private let statusLabel = NSTextField(labelWithString: "")
+    /// Off-screen twin of `statusLabel` used purely for width measurement, so
+    /// the fit/scroll decision uses the exact metric the cell renders with.
+    private let sizingLabel: NSTextField = {
+        let l = NSTextField(labelWithString: "")
+        l.maximumNumberOfLines = 1
+        return l
+    }()
     private var statusText = "♪ lyrbar"
     private var clickMonitor: Any?
     private var widthRenderTimer: Timer?
@@ -212,7 +219,7 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
         if statusItem.length != width { statusItem.length = width }
         let visibleWidth = CGFloat(width - 14)
         installStatusLabel(in: button, visibleWidth: visibleWidth, font: font)
-        let textWidth = Self.measuredWidth(text, font: font)
+        let textWidth = measuredWidth(text, font: font)
         if shouldScroll(text, visibleWidth: visibleWidth, font: font, measuredWidth: textWidth) {
             startScrolling(text, visibleWidth: visibleWidth, font: font)
         } else {
@@ -291,7 +298,7 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
 
     private func startScrolling(_ text: String, visibleWidth: CGFloat, font: NSFont) {
         guard statusItem.button != nil, let window = engine.currentLineDisplayWindow() else { return }
-        let textWidth = Self.measuredWidth(text, font: font)
+        let textWidth = measuredWidth(text, font: font)
         let lineDurationMs = max(1, window.endMs - window.startMs)
         let delayMs = min(750, max(200, Int(Double(lineDurationMs) * 0.18)))
         let arriveEarlyMs = min(450, max(150, Int(Double(lineDurationMs) * 0.12)))
@@ -358,9 +365,15 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
         }
     }
 
-    private static func measuredWidth(_ s: String, font: NSFont) -> CGFloat {
-        let attrs: [NSAttributedString.Key: Any] = [.font: font]
-        return (s as NSString).size(withAttributes: attrs).width
+    /// Width the text needs to render *without* truncating, measured through an
+    /// NSTextField cell so it matches `statusLabel` exactly. `NSString.size` runs
+    /// a few points short of the cell's layout, which made lines that overflow by
+    /// only a char or two read as "fitting" — so they truncated with an ellipsis
+    /// instead of scrolling. Using the cell's own metric closes that gap.
+    private func measuredWidth(_ s: String, font: NSFont) -> CGFloat {
+        sizingLabel.font = font
+        sizingLabel.stringValue = s
+        return ceil(sizingLabel.intrinsicContentSize.width)
     }
 
     // MARK: Click handling

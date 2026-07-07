@@ -37,7 +37,17 @@ enum LyricsService {
         } else if kind == .auto {
             results.append(contentsOf: keep(await secondary(for: q, kind: kind)))
         }
-        return results
+        // Pick the best-quality match across sources rather than always
+        // defaulting to the primary: synced beats unsynced. Stable, so the
+        // per-source match-quality ordering is preserved within each tier.
+        return preferSynced(results)
+    }
+
+    /// Stable partition putting synced candidates ahead of unsynced ones,
+    /// without disturbing the relative order produced by each provider.
+    private static func preferSynced(_ results: [LyricsResult]) -> [LyricsResult] {
+        guard results.count > 1 else { return results }
+        return results.filter(\.synced) + results.filter { !$0.synced }
     }
 }
 
