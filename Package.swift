@@ -16,6 +16,11 @@ let package = Package(
                 // checking adds noise without real safety benefit here.
                 .swiftLanguageMode(.v5)
             ]
-        )
+        ),
+        .testTarget(
+            name: "lyrbarTests",
+            dependencies: ["lyrbar"],
+            path: "Tests/lyrbarTests"
+        ),
     ]
 )

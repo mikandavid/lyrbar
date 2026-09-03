@@ -1,180 +1,476 @@
 import AppKit
 
-/// A single clickable lyric line in the popover. Clicking seeks playback.
-private final class LyricRowView: NSView {
-    let timeMs: Int
-    let label = NSTextField(labelWithString: "")
-    var onClick: ((Int) -> Void)?
+private func playbackTimeDescription(_ milliseconds: Int) -> String {
+    let seconds = max(0, milliseconds) / 1000
+    return String(format: "%d:%02d", seconds / 60, seconds % 60)
+}
 
-    init(line: LyricLine) {
-        self.timeMs = line.timeMs
+/// A lyric line is a real button so Full Keyboard Access and VoiceOver users can
+/// seek with the same control as pointer users.
+private final class LyricRowView: NSButton {
+    let timeMs: Int
+    private let lyricText: String
+    private let textSize: CGFloat
+    private let textAlignment: NSTextAlignment
+    var onActivate: ((Int) -> Void)?
+
+    init(line: LyricLine, textSize: CGFloat, alignment: NSTextAlignment) {
+        timeMs = line.timeMs
+        lyricText = line.text.isEmpty ? "♪" : line.text
+        self.textSize = textSize
+        textAlignment = alignment
         super.init(frame: .zero)
-        label.translatesAutoresizingMaskIntoConstraints = false
-        label.stringValue = line.text.isEmpty ? "♪" : line.text
-        label.font = .systemFont(ofSize: 13)
-        label.textColor = .secondaryLabelColor
-        label.alignment = .center
-        label.lineBreakMode = .byWordWrapping
-        label.maximumNumberOfLines = 0
-        label.preferredMaxLayoutWidth = 380
-        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        addSubview(label)
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
-            label.topAnchor.constraint(equalTo: topAnchor, constant: 5),
-            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -5),
-        ])
+
+        target = self
+        action = #selector(activateLine)
+        bezelStyle = .regularSquare
+        isBordered = false
+        focusRingType = .exterior
+        cell?.wraps = true
+        cell?.lineBreakMode = .byWordWrapping
+        setButtonType(.momentaryChange)
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.defaultLow, for: .horizontal)
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        setAccessibilityLabel(lyricText)
+        setAccessibilityHelp("Seek playback to \(playbackTimeDescription(timeMs)).")
+        setAccessibilityIdentifier("lyric-line-\(timeMs)")
+        updateStyle(active: false)
     }
+
     required init?(coder: NSCoder) { fatalError() }
 
     func setActive(_ active: Bool) {
-        label.textColor = active ? .labelColor : .secondaryLabelColor
-        label.font = active ? .boldSystemFont(ofSize: 15) : .systemFont(ofSize: 13)
+        updateStyle(active: active)
+        setAccessibilitySelected(active)
+        setAccessibilityValue(active ? "Current lyric at \(playbackTimeDescription(timeMs))" :
+                                        "Lyric at \(playbackTimeDescription(timeMs))")
     }
 
-    override func mouseDown(with event: NSEvent) { onClick?(timeMs) }
+    private func updateStyle(active: Bool) {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = textAlignment
+        paragraph.lineBreakMode = .byWordWrapping
+        attributedTitle = NSAttributedString(
+            string: lyricText,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: textSize, weight: active ? .semibold : .regular),
+                .foregroundColor: active ? NSColor.labelColor : NSColor.secondaryLabelColor,
+                .paragraphStyle: paragraph,
+            ]
+        )
+    }
+
+    @objc private func activateLine() { onActivate?(timeMs) }
+
     override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
 }
 
-/// Top-down coordinates so scroll-to-line math is intuitive.
+/// Top-down coordinates make scroll-to-line calculations intuitive.
 private final class FlippedStackView: NSStackView {
     override var isFlipped: Bool { true }
 }
 
-/// A slim playback progress bar that can also be clicked/dragged to seek.
-private final class ProgressBarView: NSView {
-    private var lastLaidOutFraction: CGFloat = -1
-    var fraction: CGFloat = 0 {
-        didSet {
-            if abs(fraction - lastLaidOutFraction) >= 0.001 { needsLayout = true }
-        }
+/// Keeps trackpad momentum and elastic scrolling from moving lyrics sideways.
+private final class VerticalOnlyClipView: NSClipView {
+    private var documentOriginX: CGFloat { documentView?.frame.minX ?? 0 }
+
+    override func scroll(to newOrigin: NSPoint) {
+        super.scroll(to: NSPoint(x: documentOriginX, y: newOrigin.y))
     }
-    var onScrub: ((CGFloat) -> Void)?
-    private let track = CALayer()
-    private let fill = CALayer()
+
+    override func constrainBoundsRect(_ proposedBounds: NSRect) -> NSRect {
+        var constrained = super.constrainBoundsRect(proposedBounds)
+        constrained.origin.x = documentOriginX
+        return constrained
+    }
+}
+
+private final class LyricsScrollView: NSScrollView {
+    var onUserScroll: (() -> Void)?
+
+    override func scrollWheel(with event: NSEvent) {
+        onUserScroll?()
+        super.scrollWheel(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        // Arrow, Page Up/Down, Home, End, and Space can all move a scroll view
+        // without producing a scroll-wheel event.
+        let scrollKeys: Set<UInt16> = [49, 115, 116, 119, 121, 125, 126]
+        if scrollKeys.contains(event.keyCode) { onUserScroll?() }
+        super.keyDown(with: event)
+    }
+}
+
+/// A native slider provides keyboard and accessibility semantics. Pointer drags
+/// preview locally, then issue exactly one seek after tracking finishes.
+private final class ProgressSlider: NSSlider {
+    var onPreview: ((CGFloat) -> Void)?
+    var onCommit: ((CGFloat) -> Void)?
+    private(set) var isUserScrubbing = false
+    private var durationMs = 0
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        wantsLayer = true
-        track.backgroundColor = NSColor.tertiaryLabelColor.withAlphaComponent(0.4).cgColor
-        fill.backgroundColor = AppAccentColor.current.cgColor
-        layer?.addSublayer(track)
-        layer?.addSublayer(fill)
+        minValue = 0
+        maxValue = 1
+        doubleValue = 0
+        isContinuous = true
+        controlSize = .small
+        target = self
+        action = #selector(changed)
+        setAccessibilityLabel("Playback position")
+        setAccessibilityHelp("Use the arrow keys to seek, or drag to preview a position.")
+        updateAccessibilityValue()
     }
+
     required init?(coder: NSCoder) { fatalError() }
 
-    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 6) }
-
-    override func layout() {
-        super.layout()
-        CATransaction.begin(); CATransaction.setDisableActions(true)
-        let h: CGFloat = 4
-        let y = (bounds.height - h) / 2
-        track.frame = CGRect(x: 0, y: y, width: bounds.width, height: h)
-        track.cornerRadius = h / 2
-        let w = bounds.width * max(0, min(1, fraction))
-        fill.frame = CGRect(x: 0, y: y, width: w, height: h)
-        fill.cornerRadius = h / 2
-        lastLaidOutFraction = fraction
-        CATransaction.commit()
+    override func mouseDown(with event: NSEvent) {
+        isUserScrubbing = true
+        super.mouseDown(with: event)
+        isUserScrubbing = false
+        onCommit?(CGFloat(doubleValue))
     }
 
-    override func mouseDown(with event: NSEvent) { scrub(event) }
-    override func mouseDragged(with event: NSEvent) { scrub(event) }
-    private func scrub(_ event: NSEvent) {
-        let p = convert(event.locationInWindow, from: nil)
-        guard bounds.width > 0 else { return }
-        onScrub?(max(0, min(1, p.x / bounds.width)))
+    func update(fraction: CGFloat, durationMs: Int) {
+        self.durationMs = durationMs
+        guard !isUserScrubbing else { return }
+        doubleValue = Double(max(0, min(1, fraction)))
+        updateAccessibilityValue()
     }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+
+    @objc private func changed() {
+        updateAccessibilityValue()
+        onPreview?(CGFloat(doubleValue))
+        // Keyboard and VoiceOver changes do not enter mouse tracking.
+        if !isUserScrubbing { onCommit?(CGFloat(doubleValue)) }
+    }
+
+    private func updateAccessibilityValue() {
+        let position = Int(Double(durationMs) * doubleValue)
+        setAccessibilityValueDescription(
+            "\(playbackTimeDescription(position)) of \(playbackTimeDescription(durationMs))"
+        )
+    }
+}
+
+enum LyricsPopoverAccountState: Equatable {
+    case needsClientID
+    case needsLogin
+    case needsReauthorization
+    case authorizing
+    case storageFailure(UserFacingIssue)
+    case ready
+
+    var isStorageFailure: Bool {
+        if case .storageFailure = self { return true }
+        return false
+    }
+}
+
+private final class CandidateButton: NSButton {
+    let candidateIndex: Int
+
+    init(candidate: LyricsResult, index: Int, selected: Bool) {
+        candidateIndex = index
+        super.init(frame: .zero)
+        bezelStyle = .rounded
+        alignment = .left
+        font = .systemFont(ofSize: 11)
+        cell?.wraps = true
+        cell?.lineBreakMode = .byWordWrapping
+        let preview = Self.preview(candidate)
+        let badge = candidate.synced ? "Synced" : "Text only"
+        let marker = selected ? "✓ " : ""
+        title = "\(marker)\(candidate.label)\n\(candidate.source) · \(badge)\n\(preview)"
+        toolTip = title
+        setAccessibilityLabel("\(selected ? "Selected, " : "")\(candidate.label), \(candidate.source), \(badge). \(preview)")
+        setAccessibilityHelp("Select this lyrics match.")
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private static func preview(_ candidate: LyricsResult) -> String {
+        let text = candidate.lines.first(where: { !$0.text.trimmingCharacters(in: .whitespaces).isEmpty })?.text
+            ?? candidate.plain?.split(separator: "\n").first.map(String.init)
+            ?? "No preview available"
+        let compact = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return compact.count > 72 ? String(compact.prefix(69)) + "…" : compact
+    }
+}
+
+@MainActor
+private final class MatchPickerController: NSViewController {
+    var onSelect: ((Int) -> Void)?
+    var onWrong: (() -> Void)?
+    var onUndo: (() -> Void)?
+    var onReload: (() -> Void)?
+    var onSettings: (() -> Void)?
+
+    private let candidates: [LyricsResult]
+    private let selectedIndex: Int
+    private let canUndo: Bool
+
+    init(candidates: [LyricsResult], selectedIndex: Int, canUndo: Bool) {
+        self.candidates = candidates
+        self.selectedIndex = selectedIndex
+        self.canUndo = canUndo
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func loadView() {
+        let visibleRows = max(1, min(5, candidates.count))
+        let height = CGFloat(150 + visibleRows * 72)
+        preferredContentSize = NSSize(width: 380, height: min(520, height))
+        let root = NSView(frame: NSRect(origin: .zero, size: preferredContentSize))
+
+        let title = NSTextField(labelWithString: "Choose Lyrics")
+        title.font = .systemFont(ofSize: 15, weight: .semibold)
+        let detail = NSTextField(wrappingLabelWithString:
+            candidates.isEmpty
+                ? "No matches are available yet. Reload or choose another provider in Lyrics Settings."
+                : "Compare the provider, match label, and lyric preview before selecting.")
+        detail.font = .systemFont(ofSize: 11)
+        detail.textColor = .secondaryLabelColor
+
+        let list = FlippedStackView()
+        list.orientation = .vertical
+        list.spacing = 8
+        list.alignment = .leading
+        list.translatesAutoresizingMaskIntoConstraints = false
+
+        if candidates.isEmpty {
+            let none = NSTextField(labelWithString: "No lyric matches")
+            none.textColor = .tertiaryLabelColor
+            none.alignment = .center
+            list.addArrangedSubview(none)
+            none.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
+        } else {
+            for (index, candidate) in candidates.enumerated() {
+                let button = CandidateButton(candidate: candidate,
+                                             index: index,
+                                             selected: index == selectedIndex)
+                button.target = self
+                button.action = #selector(candidateTapped(_:))
+                list.addArrangedSubview(button)
+                NSLayoutConstraint.activate([
+                    button.widthAnchor.constraint(equalTo: list.widthAnchor),
+                    button.heightAnchor.constraint(equalToConstant: 64),
+                ])
+            }
+        }
+
+        let scroll = NSScrollView()
+        scroll.contentView = VerticalOnlyClipView()
+        scroll.documentView = list
+        scroll.hasVerticalScroller = candidates.count > 5
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        list.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor).isActive = true
+
+        let wrong = NSButton(title: "Wrong Match", target: self, action: #selector(wrongTapped))
+        wrong.bezelStyle = .rounded
+        wrong.isEnabled = candidates.indices.contains(selectedIndex)
+        wrong.toolTip = "Exclude this match. You can undo the change."
+        wrong.setAccessibilityHelp("Excludes the current lyrics match and shows an Undo action.")
+
+        let undo = NSButton(title: "Undo", target: self, action: #selector(undoTapped))
+        undo.bezelStyle = .rounded
+        undo.isEnabled = canUndo
+
+        let reload = NSButton(title: "Reload", target: self, action: #selector(reloadTapped))
+        reload.bezelStyle = .rounded
+        let settings = NSButton(title: "Lyrics Settings…", target: self, action: #selector(settingsTapped))
+        settings.bezelStyle = .rounded
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let actions = NSStackView(views: [wrong, undo, spacer, reload, settings])
+        actions.orientation = .horizontal
+        actions.alignment = .centerY
+        actions.spacing = 8
+
+        let layout = NSStackView(views: [title, detail, scroll, actions])
+        layout.orientation = .vertical
+        layout.alignment = .leading
+        layout.spacing = 10
+        layout.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
+        layout.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(layout)
+        NSLayoutConstraint.activate([
+            layout.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            layout.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            layout.topAnchor.constraint(equalTo: root.topAnchor),
+            layout.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            title.widthAnchor.constraint(equalTo: layout.widthAnchor, constant: -28),
+            detail.widthAnchor.constraint(equalTo: layout.widthAnchor, constant: -28),
+            scroll.widthAnchor.constraint(equalTo: layout.widthAnchor, constant: -28),
+            actions.widthAnchor.constraint(equalTo: layout.widthAnchor, constant: -28),
+        ])
+        view = root
+    }
+
+    @objc private func candidateTapped(_ sender: CandidateButton) { onSelect?(sender.candidateIndex) }
+    @objc private func wrongTapped() { onWrong?() }
+    @objc private func undoTapped() { onUndo?() }
+    @objc private func reloadTapped() { onReload?() }
+    @objc private func settingsTapped() { onSettings?() }
 }
 
 @MainActor
 final class LyricsPopoverController: NSViewController {
-    static let contentSize = NSSize(width: 420, height: 520)
+    static let standardContentSize = NSSize(width: 420, height: 540)
+    static let compactContentSize = NSSize(width: 420, height: 320)
+    static let loadingContentSize = NSSize(width: 420, height: 400)
 
     private weak var engine: LyricsEngine?
-    var onSeek: ((Int) -> Void)?           // absolute playback position (ms)
-    var onNextMatch: (() -> Void)?
-    var onProviderChange: ((LyricsProviderKind) -> Void)?
-    var onWidthChange: ((Double) -> Void)?
-    var onOffsetChange: ((Int) -> Void)?
-    var onTrash: (() -> Void)?
+    var accountState: LyricsPopoverAccountState = .needsClientID
+
+    var onSeek: ((Int) -> Void)?
+    var onSelectMatch: ((Int) -> Void)?
+    var onTrash: (() -> Bool)?
+    var onUndoWrongLyrics: ((String, String) -> Bool)?
+    var onReloadLyrics: (() -> Void)?
     var onResume: (() -> Void)?
     var onPrevious: (() -> Void)?
     var onPlayPause: (() -> Void)?
     var onNext: (() -> Void)?
-    var onShowDevices: ((NSView) -> Void)?   // anchor view for the device picker
-    var onShowSettings: ((NSView) -> Void)?
-    var onQuit: (() -> Void)?
+    var onShowDevices: ((NSView) -> Void)?
+    var onCopySongLink: (() -> Bool)?
+    var onShowSettings: ((PreferencesSection?) -> Void)?
+    var onLogin: (() -> Void)?
+    var onCancelLogin: (() -> Void)?
+    var onHelp: (() -> Void)?
+    var onOpenSpotify: (() -> Void)?
+    var onRetry: (() -> Void)?
+    var onPreferredContentSizeChange: ((NSSize) -> Void)?
 
-    // Header
+    private let header = NSView()
     private let artwork = NSImageView()
-    private let titleLabel = NSTextField(labelWithString: "lyrbar")
+    private let titleLabel = NSTextField(labelWithString: "Lyrbar")
     private let artistLabel = NSTextField(labelWithString: "")
     private let sourceLabel = NSTextField(labelWithString: "")
 
-    // Transport + progress
+    private let transportSection = NSStackView()
     private let prevButton = NSButton()
     private let playPauseButton = NSButton()
     private let nextTrackButton = NSButton()
-    private let progressBar = ProgressBarView()
+    private let progressSlider = ProgressSlider()
     private let elapsedLabel = NSTextField(labelWithString: "0:00")
     private let durationLabel = NSTextField(labelWithString: "0:00")
-    private lazy var transportRow = NSStackView()
-    private lazy var progressRow = NSStackView()
 
-    // Lyrics
-    private let scrollView = NSScrollView()
-    private let stack = FlippedStackView()
-    private let emptyLabel = NSTextField(labelWithString: "")
+    private let issueBanner = NSStackView()
+    private let issueLabel = NSTextField(wrappingLabelWithString: "")
+    private let issueRetryButton = NSButton(title: "Retry", target: nil, action: nil)
+
+    private let contentHost = NSView()
+    private let scrollView = LyricsScrollView()
+    private let lyricsStack = FlippedStackView()
+    private let stateStack = NSStackView()
+    private let stateIcon = NSImageView()
+    private let stateTitleLabel = NSTextField(labelWithString: "")
+    private let stateDetailLabel = NSTextField(wrappingLabelWithString: "")
+    private let primaryStateButton = NSButton()
+    private let secondaryStateButton = NSButton()
+    private let returnToCurrentButton = NSButton(title: "Return to Current Lyric", target: nil, action: nil)
     private var rows: [LyricRowView] = []
 
-    // Up next
+    private let footer = NSStackView()
     private let upNextIcon = NSImageView()
     private let upNextLabel = NSTextField(labelWithString: "")
-    private lazy var upNextRow = NSStackView()
-
-    // Footer controls
-    private let nextButton = NSButton()
-    private let trashButton = NSButton()
+    private let upNextRow = NSStackView()
+    private let undoLabel = NSTextField(labelWithString: "Lyrics match excluded")
+    private let undoButton = NSButton(title: "Undo", target: nil, action: nil)
+    private let undoRow = NSStackView()
+    private let fixLyricsButton = NSButton()
     private let deviceButton = NSButton()
+    private let copyLinkButton = NSButton()
     private let settingsButton = NSButton()
-    private let quitButton = NSButton()
-    private let resumeButton = NSButton(title: "▶︎ Resume syncing", target: nil, action: nil)
-    private let providerPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    private var widthSlider: SliderItemView!
-    private var offsetSlider: SliderItemView!
 
     private var artURLLoaded: String?
     private var refreshTimer: Timer?
+    private var copyFeedbackTimer: Timer?
     private var artworkTask: URLSessionDataTask?
     private var highlightedRowIndex: Int?
+    private var isFollowingLyrics = UISettings.shared.followLyrics
+    private var followTrackId: String?
+    private var undoTrackId: String?
+    private var undoFingerprint: String?
+    private var matchPopover: NSPopover?
+    private var statePrimaryAction: (() -> Void)?
+    private var stateSecondaryAction: (() -> Void)?
+
     private static let placeholder: NSImage? = {
-        let cfg = NSImage.SymbolConfiguration(pointSize: 22, weight: .light)
-        return NSImage(systemSymbolName: "music.note", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        let config = NSImage.SymbolConfiguration(pointSize: 22, weight: .light)
+        return NSImage(systemSymbolName: "music.note", accessibilityDescription: "Album artwork")?
+            .withSymbolConfiguration(config)
     }()
 
     init(engine: LyricsEngine) {
         self.engine = engine
         super.init(nibName: nil, bundle: nil)
     }
+
     required init?(coder: NSCoder) { fatalError() }
 
     deinit {
         refreshTimer?.invalidate()
+        copyFeedbackTimer?.invalidate()
         artworkTask?.cancel()
     }
 
-    // MARK: Layout
-
     override func loadView() {
-        preferredContentSize = Self.contentSize
-        let root = NSView(frame: NSRect(origin: .zero, size: Self.contentSize))
+        preferredContentSize = Self.compactContentSize
+        let root = NSView(frame: NSRect(origin: .zero, size: preferredContentSize))
 
-        // ---- Header: artwork + title/artist/source ----
+        configureHeader()
+        configureTransport()
+        configureIssueBanner()
+        configureContent()
+        configureFooter()
+
+        let topDivider = NSBox()
+        topDivider.boxType = .separator
+        let bottomDivider = NSBox()
+        bottomDivider.boxType = .separator
+
+        let layout = NSStackView(views: [header, transportSection, topDivider, issueBanner,
+                                         contentHost, bottomDivider, footer])
+        layout.orientation = .vertical
+        layout.alignment = .leading
+        layout.spacing = 0
+        layout.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(layout)
+
+        NSLayoutConstraint.activate([
+            layout.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            layout.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            layout.topAnchor.constraint(equalTo: root.topAnchor),
+            layout.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            header.widthAnchor.constraint(equalTo: layout.widthAnchor),
+            transportSection.widthAnchor.constraint(equalTo: layout.widthAnchor),
+            topDivider.widthAnchor.constraint(equalTo: layout.widthAnchor, constant: -16),
+            issueBanner.widthAnchor.constraint(equalTo: layout.widthAnchor),
+            contentHost.widthAnchor.constraint(equalTo: layout.widthAnchor),
+            contentHost.heightAnchor.constraint(greaterThanOrEqualToConstant: 118),
+            bottomDivider.widthAnchor.constraint(equalTo: layout.widthAnchor, constant: -16),
+            footer.widthAnchor.constraint(equalTo: layout.widthAnchor),
+        ])
+
+        view = root
+    }
+
+    private func configureHeader() {
+        header.translatesAutoresizingMaskIntoConstraints = false
+        header.heightAnchor.constraint(equalToConstant: 76).isActive = true
+
         artwork.translatesAutoresizingMaskIntoConstraints = false
         artwork.wantsLayer = true
         artwork.layer?.cornerRadius = 8
@@ -182,489 +478,806 @@ final class LyricsPopoverController: NSViewController {
         artwork.imageScaling = .scaleProportionallyUpOrDown
         artwork.image = Self.placeholder
         artwork.contentTintColor = .tertiaryLabelColor
-        root.addSubview(artwork)
+        artwork.setAccessibilityLabel("Album artwork")
+        header.addSubview(artwork)
 
         titleLabel.font = .systemFont(ofSize: 15, weight: .bold)
         titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         artistLabel.font = .systemFont(ofSize: 12)
         artistLabel.textColor = .secondaryLabelColor
         artistLabel.lineBreakMode = .byTruncatingTail
-        artistLabel.translatesAutoresizingMaskIntoConstraints = false
         artistLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         sourceLabel.font = .systemFont(ofSize: 10)
         sourceLabel.textColor = .tertiaryLabelColor
         sourceLabel.lineBreakMode = .byTruncatingTail
-        sourceLabel.translatesAutoresizingMaskIntoConstraints = false
         sourceLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let titleStack = NSStackView(views: [titleLabel, artistLabel, sourceLabel])
-        titleStack.orientation = .vertical
-        titleStack.alignment = .leading
-        titleStack.spacing = 1
-        titleStack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(titleStack)
-
-        // ---- Transport ----
-        configureTransport(prevButton, symbol: "backward.fill", size: 13, action: #selector(prevTapped))
-        configureTransport(playPauseButton, symbol: "play.fill", size: 19, action: #selector(playPauseTapped))
-        configureTransport(nextTrackButton, symbol: "forward.fill", size: 13, action: #selector(nextTrackTapped))
-        transportRow = NSStackView(views: [prevButton, playPauseButton, nextTrackButton])
-        transportRow.orientation = .horizontal
-        transportRow.spacing = 26
-        transportRow.alignment = .centerY
-        transportRow.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(transportRow)
-
-        // ---- Progress ----
-        for l in [elapsedLabel, durationLabel] {
-            l.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
-            l.textColor = .tertiaryLabelColor
-        }
-        durationLabel.alignment = .right
-        progressBar.translatesAutoresizingMaskIntoConstraints = false
-        progressBar.onScrub = { [weak self] frac in
-            guard let self, let np = self.engine?.nowPlaying, np.durationMs > 0 else { return }
-            self.onSeek?(Int(frac * CGFloat(np.durationMs)))
-        }
-        progressRow = NSStackView(views: [elapsedLabel, progressBar, durationLabel])
-        progressRow.orientation = .horizontal
-        progressRow.spacing = 8
-        progressRow.alignment = .centerY
-        progressRow.translatesAutoresizingMaskIntoConstraints = false
-        elapsedLabel.setContentHuggingPriority(.required, for: .horizontal)
-        durationLabel.setContentHuggingPriority(.required, for: .horizontal)
-        root.addSubview(progressRow)
-
-        let topDivider = NSBox(); topDivider.boxType = .separator
-        topDivider.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(topDivider)
-
-        // ---- Lyrics ----
-        stack.orientation = .vertical
-        stack.alignment = .centerX
-        stack.spacing = 2
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true
-        scrollView.drawsBackground = false
-        scrollView.documentView = stack
-        root.addSubview(scrollView)
-
-        emptyLabel.font = .systemFont(ofSize: 13)
-        emptyLabel.textColor = .tertiaryLabelColor
-        emptyLabel.alignment = .center
-        emptyLabel.maximumNumberOfLines = 0
-        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(emptyLabel)
-
-        resumeButton.bezelStyle = .rounded
-        resumeButton.target = self
-        resumeButton.action = #selector(resumeTapped)
-        resumeButton.isHidden = true
-        resumeButton.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(resumeButton)
-
-        let bottomDivider = NSBox(); bottomDivider.boxType = .separator
-        bottomDivider.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(bottomDivider)
-
-        let controls = buildControls()
-        controls.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(controls)
+        let labels = NSStackView(views: [titleLabel, artistLabel, sourceLabel])
+        labels.orientation = .vertical
+        labels.alignment = .leading
+        labels.spacing = 1
+        labels.translatesAutoresizingMaskIntoConstraints = false
+        header.addSubview(labels)
 
         NSLayoutConstraint.activate([
-            artwork.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
-            artwork.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
+            artwork.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 14),
+            artwork.centerYAnchor.constraint(equalTo: header.centerYAnchor),
             artwork.widthAnchor.constraint(equalToConstant: 52),
             artwork.heightAnchor.constraint(equalToConstant: 52),
-
-            titleStack.leadingAnchor.constraint(equalTo: artwork.trailingAnchor, constant: 12),
-            titleStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
-            titleStack.centerYAnchor.constraint(equalTo: artwork.centerYAnchor),
-
-            transportRow.topAnchor.constraint(equalTo: artwork.bottomAnchor, constant: 12),
-            transportRow.centerXAnchor.constraint(equalTo: root.centerXAnchor),
-
-            progressRow.topAnchor.constraint(equalTo: transportRow.bottomAnchor, constant: 10),
-            progressRow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
-            progressRow.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
-
-            topDivider.topAnchor.constraint(equalTo: progressRow.bottomAnchor, constant: 10),
-            topDivider.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 8),
-            topDivider.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -8),
-
-            scrollView.topAnchor.constraint(equalTo: topDivider.bottomAnchor, constant: 6),
-            scrollView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor, constant: -6),
-
-            stack.widthAnchor.constraint(equalTo: scrollView.widthAnchor),
-
-            emptyLabel.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
-            emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
-            emptyLabel.widthAnchor.constraint(lessThanOrEqualTo: root.widthAnchor, constant: -28),
-
-            resumeButton.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
-            resumeButton.topAnchor.constraint(equalTo: emptyLabel.bottomAnchor, constant: 12),
-
-            bottomDivider.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 8),
-            bottomDivider.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -8),
-            bottomDivider.bottomAnchor.constraint(equalTo: controls.topAnchor, constant: -4),
-
-            controls.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            controls.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            controls.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -8),
+            labels.leadingAnchor.constraint(equalTo: artwork.trailingAnchor, constant: 12),
+            labels.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -14),
+            labels.centerYAnchor.constraint(equalTo: artwork.centerYAnchor),
         ])
-        self.view = root
     }
 
-    private func configureTransport(_ b: NSButton, symbol: String, size: CGFloat, action: Selector) {
-        b.bezelStyle = .regularSquare
-        b.isBordered = false
-        b.imagePosition = .imageOnly
-        b.contentTintColor = .labelColor
-        let cfg = NSImage.SymbolConfiguration(pointSize: size, weight: .medium)
-        b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
-        b.target = self
-        b.action = action
-        b.translatesAutoresizingMaskIntoConstraints = false
+    private func configureTransport() {
+        configureTransportButton(prevButton, symbol: "backward.fill", title: "Previous Track",
+                                 size: 13, action: #selector(prevTapped))
+        configureTransportButton(playPauseButton, symbol: "play.fill", title: "Play",
+                                 size: 19, action: #selector(playPauseTapped))
+        configureTransportButton(nextTrackButton, symbol: "forward.fill", title: "Next Track",
+                                 size: 13, action: #selector(nextTrackTapped))
+
+        let buttons = NSStackView(views: [prevButton, playPauseButton, nextTrackButton])
+        buttons.orientation = .horizontal
+        buttons.spacing = 26
+        buttons.alignment = .centerY
+
+        for label in [elapsedLabel, durationLabel] {
+            label.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+            label.textColor = .tertiaryLabelColor
+        }
+        durationLabel.alignment = .right
+        elapsedLabel.setContentHuggingPriority(.required, for: .horizontal)
+        durationLabel.setContentHuggingPriority(.required, for: .horizontal)
+        progressSlider.translatesAutoresizingMaskIntoConstraints = false
+        progressSlider.onPreview = { [weak self] fraction in self?.previewScrub(fraction) }
+        progressSlider.onCommit = { [weak self] fraction in self?.commitScrub(fraction) }
+
+        let progress = NSStackView(views: [elapsedLabel, progressSlider, durationLabel])
+        progress.orientation = .horizontal
+        progress.spacing = 8
+        progress.alignment = .centerY
+        progress.translatesAutoresizingMaskIntoConstraints = false
+
+        transportSection.orientation = .vertical
+        transportSection.alignment = .centerX
+        transportSection.spacing = 8
+        transportSection.edgeInsets = NSEdgeInsets(top: 0, left: 14, bottom: 10, right: 14)
+        transportSection.addArrangedSubview(buttons)
+        transportSection.addArrangedSubview(progress)
+        progress.widthAnchor.constraint(equalTo: transportSection.widthAnchor, constant: -28).isActive = true
+    }
+
+    private func configureTransportButton(_ button: NSButton, symbol: String, title: String,
+                                          size: CGFloat, action: Selector) {
+        button.bezelStyle = .regularSquare
+        button.isBordered = false
+        button.imagePosition = .imageOnly
+        button.contentTintColor = .labelColor
+        let config = NSImage.SymbolConfiguration(pointSize: size, weight: .medium)
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
+            .withSymbolConfiguration(config)
+        button.target = self
+        button.action = action
+        button.toolTip = title
+        button.setAccessibilityLabel(title)
+        button.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            b.widthAnchor.constraint(equalToConstant: 30),
-            b.heightAnchor.constraint(equalToConstant: 28),
+            button.widthAnchor.constraint(equalToConstant: 32),
+            button.heightAnchor.constraint(equalToConstant: 30),
         ])
     }
 
-    private func buildControls() -> NSView {
-        let container = NSStackView()
-        container.orientation = .vertical
-        container.alignment = .leading
-        container.spacing = 8
-        container.edgeInsets = NSEdgeInsets(top: 0, left: 14, bottom: 0, right: 14)
+    private func configureIssueBanner() {
+        let icon = NSImageView(image: NSImage(systemSymbolName: "exclamationmark.triangle.fill",
+                                             accessibilityDescription: "Warning") ?? NSImage())
+        icon.contentTintColor = .systemOrange
+        icon.setAccessibilityElement(false)
+        issueLabel.font = .systemFont(ofSize: 11)
+        issueLabel.textColor = .secondaryLabelColor
+        issueLabel.maximumNumberOfLines = 3
+        issueRetryButton.target = self
+        issueRetryButton.action = #selector(retryTapped)
+        issueRetryButton.bezelStyle = .rounded
+        issueRetryButton.controlSize = .small
 
-        // ---- Up next preview ----
-        let cfg = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+        issueBanner.orientation = .horizontal
+        issueBanner.alignment = .centerY
+        issueBanner.spacing = 8
+        issueBanner.edgeInsets = NSEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
+        issueBanner.addArrangedSubview(icon)
+        issueBanner.addArrangedSubview(issueLabel)
+        issueBanner.addArrangedSubview(issueRetryButton)
+        issueLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        issueBanner.isHidden = true
+    }
+
+    private func configureContent() {
+        contentHost.translatesAutoresizingMaskIntoConstraints = false
+
+        lyricsStack.orientation = .vertical
+        lyricsStack.alignment = .centerX
+        lyricsStack.spacing = 2
+        lyricsStack.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.contentView = VerticalOnlyClipView()
+        scrollView.documentView = lyricsStack
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.horizontalScrollElasticity = .none
+        scrollView.autohidesScrollers = true
+        scrollView.drawsBackground = false
+        scrollView.setAccessibilityLabel("Lyrics")
+        scrollView.onUserScroll = { [weak self] in self?.pauseFollowingForManualScroll() }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(userDidStartLiveScroll),
+            name: NSScrollView.willStartLiveScrollNotification,
+            object: scrollView
+        )
+        contentHost.addSubview(scrollView)
+
+        stateIcon.contentTintColor = .secondaryLabelColor
+        stateIcon.setAccessibilityElement(false)
+        stateTitleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        stateTitleLabel.alignment = .center
+        stateDetailLabel.font = .systemFont(ofSize: 12)
+        stateDetailLabel.textColor = .secondaryLabelColor
+        stateDetailLabel.alignment = .center
+        stateDetailLabel.maximumNumberOfLines = 0
+        primaryStateButton.bezelStyle = .rounded
+        primaryStateButton.keyEquivalent = "\r"
+        primaryStateButton.target = self
+        primaryStateButton.action = #selector(primaryStateTapped)
+        secondaryStateButton.bezelStyle = .rounded
+        secondaryStateButton.target = self
+        secondaryStateButton.action = #selector(secondaryStateTapped)
+
+        stateStack.orientation = .vertical
+        stateStack.alignment = .centerX
+        stateStack.spacing = 8
+        stateStack.translatesAutoresizingMaskIntoConstraints = false
+        stateStack.addArrangedSubview(stateIcon)
+        stateStack.addArrangedSubview(stateTitleLabel)
+        stateStack.addArrangedSubview(stateDetailLabel)
+        stateStack.addArrangedSubview(primaryStateButton)
+        stateStack.addArrangedSubview(secondaryStateButton)
+        contentHost.addSubview(stateStack)
+
+        returnToCurrentButton.target = self
+        returnToCurrentButton.action = #selector(returnToCurrentTapped)
+        returnToCurrentButton.bezelStyle = .roundRect
+        returnToCurrentButton.controlSize = .small
+        returnToCurrentButton.setAccessibilityHelp("Resume automatic lyric scrolling.")
+        returnToCurrentButton.translatesAutoresizingMaskIntoConstraints = false
+        returnToCurrentButton.isHidden = true
+        contentHost.addSubview(returnToCurrentButton)
+
+        NSLayoutConstraint.activate([
+            scrollView.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 6),
+            scrollView.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor, constant: -6),
+            lyricsStack.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor),
+            stateStack.centerXAnchor.constraint(equalTo: contentHost.centerXAnchor),
+            stateStack.centerYAnchor.constraint(equalTo: contentHost.centerYAnchor),
+            stateStack.widthAnchor.constraint(equalTo: contentHost.widthAnchor, constant: -48),
+            stateStack.topAnchor.constraint(greaterThanOrEqualTo: contentHost.topAnchor, constant: 14),
+            stateStack.bottomAnchor.constraint(lessThanOrEqualTo: contentHost.bottomAnchor, constant: -14),
+            stateDetailLabel.widthAnchor.constraint(equalTo: stateStack.widthAnchor),
+            returnToCurrentButton.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 10),
+            returnToCurrentButton.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor, constant: -12),
+        ])
+    }
+
+    private func configureFooter() {
+        let iconConfig = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
         upNextIcon.image = NSImage(systemSymbolName: "forward.end",
-                                   accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+                                   accessibilityDescription: "Up next")?.withSymbolConfiguration(iconConfig)
         upNextIcon.contentTintColor = .tertiaryLabelColor
-        upNextIcon.setContentHuggingPriority(.required, for: .horizontal)
+        upNextIcon.setAccessibilityElement(false)
         upNextLabel.font = .systemFont(ofSize: 11)
         upNextLabel.textColor = .secondaryLabelColor
         upNextLabel.lineBreakMode = .byTruncatingTail
-        upNextRow = NSStackView(views: [upNextIcon, upNextLabel])
         upNextRow.orientation = .horizontal
         upNextRow.spacing = 5
         upNextRow.alignment = .centerY
+        upNextRow.addArrangedSubview(upNextIcon)
+        upNextRow.addArrangedSubview(upNextLabel)
         upNextRow.isHidden = true
-        container.addArrangedSubview(upNextRow)
 
-        // ---- Icon action row ----
-        configureIconButton(nextButton, symbol: "arrow.triangle.2.circlepath",
-                            action: #selector(nextTapped),
-                            tip: "Show a different lyrics match")
-        configureIconButton(trashButton, symbol: "trash",
-                            action: #selector(trashTapped),
-                            tip: "Throw out these lyrics as a wrong match (won't show again)")
-        configureIconButton(deviceButton, symbol: "airplayaudio",
-                            action: #selector(deviceTapped),
-                            tip: "Switch playback device")
-        configureIconButton(settingsButton, symbol: "gearshape",
-                            action: #selector(settingsTapped),
-                            tip: "Settings")
-        configureIconButton(quitButton, symbol: "power",
-                            action: #selector(quitTapped),
-                            tip: "Quit lyrbar")
+        undoLabel.font = .systemFont(ofSize: 11)
+        undoLabel.textColor = .secondaryLabelColor
+        undoButton.target = self
+        undoButton.action = #selector(undoWrongLyricsTapped)
+        undoButton.bezelStyle = .inline
+        undoButton.controlSize = .small
+        undoRow.orientation = .horizontal
+        undoRow.alignment = .centerY
+        undoRow.spacing = 8
+        undoRow.addArrangedSubview(undoLabel)
+        undoRow.addArrangedSubview(undoButton)
+        undoRow.isHidden = true
 
-        providerPopup.controlSize = .small
-        providerPopup.font = .systemFont(ofSize: 11)
-        providerPopup.removeAllItems()
-        providerPopup.addItems(withTitles: LyricsProviderKind.allCases.map(\.display))
-        providerPopup.target = self
-        providerPopup.action = #selector(providerChanged)
-        providerPopup.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        configureFooterButton(fixLyricsButton, title: "Fix Lyrics…", symbol: "music.note.list",
+                              action: #selector(fixLyricsTapped))
+        configureFooterButton(deviceButton, title: "Device", symbol: "airplayaudio",
+                              action: #selector(deviceTapped))
+        configureFooterButton(copyLinkButton, title: "", symbol: "link",
+                              action: #selector(copyLinkTapped), accessibilityTitle: "Copy Spotify Song Link")
+        configureFooterButton(settingsButton, title: "Settings", symbol: "gearshape",
+                              action: #selector(settingsTapped))
 
         let spacer = NSView()
-        spacer.translatesAutoresizingMaskIntoConstraints = false
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let actions = NSStackView(views: [fixLyricsButton, deviceButton, spacer, copyLinkButton, settingsButton])
+        actions.orientation = .horizontal
+        actions.alignment = .centerY
+        actions.spacing = 8
 
-        let row = NSStackView(views: [nextButton, trashButton, deviceButton, spacer, settingsButton, quitButton])
-        row.orientation = .horizontal
-        row.spacing = 10
-        row.alignment = .centerY
-        container.addArrangedSubview(row)
-
-        widthSlider = SliderItemView(title: "Menu bar width",
-                                     range: Settings.widthRange,
-                                     value: Settings.shared.width,
-                                     format: { "\(Int($0)) px" })
-        widthSlider.onChange = { [weak self] v in self?.onWidthChange?(v) }
-
-        offsetSlider = SliderItemView(title: "Lyric offset (this song)",
-                                      range: Settings.offsetRange,
-                                      value: Double(engine?.currentOffsetMs ?? 0),
-                                      format: { String(format: "%+d ms", Int($0)) })
-        offsetSlider.onChange = { [weak self] v in self?.onOffsetChange?(Int(v)) }
-
-        for v in [upNextRow as NSView, row as NSView] {
-            v.widthAnchor.constraint(equalTo: container.widthAnchor, constant: -28).isActive = true
-        }
-        return container
-    }
-
-    /// A borderless SF-Symbol button used in the footer action row.
-    private func configureIconButton(_ b: NSButton, symbol: String, action: Selector, tip: String) {
-        b.bezelStyle = .regularSquare
-        b.isBordered = false
-        b.imagePosition = .imageOnly
-        b.contentTintColor = .secondaryLabelColor
-        let cfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
-        b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)?.withSymbolConfiguration(cfg)
-        b.target = self
-        b.action = action
-        b.toolTip = tip
-        b.translatesAutoresizingMaskIntoConstraints = false
-        b.setContentHuggingPriority(.required, for: .horizontal)
-        NSLayoutConstraint.activate([
-            b.widthAnchor.constraint(equalToConstant: 24),
-            b.heightAnchor.constraint(equalToConstant: 24),
-        ])
-    }
-
-    /// Update the "Up next" footer preview (nil hides the row).
-    func updateUpNext(_ upNext: UpNext?) {
-        guard isViewLoaded else { return }
-        if let upNext {
-            upNextLabel.stringValue = "Up next · \(upNext.title) — \(upNext.artist)"
-            upNextRow.isHidden = false
-        } else {
-            upNextRow.isHidden = true
+        footer.orientation = .vertical
+        footer.alignment = .leading
+        footer.spacing = 6
+        footer.edgeInsets = NSEdgeInsets(top: 6, left: 14, bottom: 8, right: 14)
+        footer.addArrangedSubview(upNextRow)
+        footer.addArrangedSubview(undoRow)
+        footer.addArrangedSubview(actions)
+        for row in [upNextRow, undoRow, actions] {
+            row.widthAnchor.constraint(equalTo: footer.widthAnchor, constant: -28).isActive = true
         }
     }
 
-    // MARK: Appearance lifecycle — drive the live progress/transport refresh.
+    private func configureFooterButton(_ button: NSButton, title: String, symbol: String,
+                                       action: Selector, accessibilityTitle: String? = nil) {
+        button.title = title
+        button.bezelStyle = .roundRect
+        button.controlSize = .small
+        button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+        let label = accessibilityTitle ?? title.replacingOccurrences(of: "…", with: "")
+        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
+            .withSymbolConfiguration(config)
+        button.target = self
+        button.action = action
+        button.toolTip = label
+        button.setAccessibilityLabel(label)
+    }
 
     override func viewWillAppear() {
         super.viewWillAppear()
         startRefresh()
     }
+
     override func viewDidDisappear() {
         super.viewDidDisappear()
         stopRefresh()
+        matchPopover?.performClose(nil)
+        matchPopover = nil
     }
 
     private func startRefresh() {
         stopRefresh()
         updateTransport()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateTransport() }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.updateTransport()
+                if let state = self.engine?.state {
+                    self.updateIssueBanner(for: state)
+                }
+            }
         }
     }
+
     private func stopRefresh() {
-        refreshTimer?.invalidate(); refreshTimer = nil
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+    }
+
+    func reload() {
+        guard isViewLoaded, let engine else { return }
+        clearLyrics()
+        updateHeader()
+        updateTransport()
+        updateUpNext(engine.isSuspended ? nil : engine.upNext)
+        updateIssueBanner(for: engine.state)
+
+        fixLyricsButton.isEnabled = engine.nowPlaying != nil
+        deviceButton.isEnabled = accountState == .ready
+        copyLinkButton.isEnabled = engine.nowPlaying != nil
+        fixLyricsButton.isHidden = engine.nowPlaying == nil
+        deviceButton.isHidden = engine.nowPlaying == nil
+        copyLinkButton.isHidden = engine.nowPlaying == nil
+
+        if followTrackId != engine.nowPlaying?.trackId {
+            followTrackId = engine.nowPlaying?.trackId
+            isFollowingLyrics = UISettings.shared.followLyrics
+            returnToCurrentButton.isHidden = isFollowingLyrics || engine.lines.isEmpty
+            if undoTrackId != followTrackId { hideUndo() }
+        }
+
+        if accountState != .ready {
+            renderAccountState()
+            setPreferredContentSize(Self.compactContentSize)
+            return
+        }
+
+        switch engine.state {
+        case .suspended:
+            showState(symbol: "pause.circle", title: "Syncing paused",
+                      detail: "Lyrbar paused after ten minutes without active playback.",
+                      primary: "Resume Syncing", primaryAction: { [weak self] in self?.onResume?() },
+                      secondary: "Open Spotify", secondaryAction: { [weak self] in self?.onOpenSpotify?() })
+            setPreferredContentSize(Self.compactContentSize)
+            return
+        case .connecting where engine.nowPlaying == nil:
+            showState(symbol: "arrow.triangle.2.circlepath", title: "Connecting to Spotify",
+                      detail: "Checking your active playback device…",
+                      primary: "Retry", primaryAction: { [weak self] in self?.onRetry?() })
+            setPreferredContentSize(Self.compactContentSize)
+            return
+        case .failed(let issue) where engine.nowPlaying == nil:
+            showIssueState(issue)
+            setPreferredContentSize(Self.compactContentSize)
+            return
+        case .stale(_, let issue) where engine.nowPlaying == nil:
+            showIssueState(issue)
+            setPreferredContentSize(Self.compactContentSize)
+            return
+        default:
+            break
+        }
+
+        guard engine.nowPlaying != nil else {
+            showState(symbol: "music.note", title: "Ready for Lyrics",
+                      detail: "Start playback in Spotify and lyrics will appear here.",
+                      primary: "Open Spotify", primaryAction: { [weak self] in self?.onOpenSpotify?() },
+                      secondary: "Retry", secondaryAction: { [weak self] in self?.onRetry?() })
+            setPreferredContentSize(Self.compactContentSize)
+            return
+        }
+
+        if engine.isLoadingLyrics {
+            showState(symbol: "text.magnifyingglass", title: "Finding Lyrics",
+                      detail: "Searching \(Settings.shared.provider.display) for the best match…",
+                      primary: "Lyrics Settings…", primaryAction: { [weak self] in self?.onShowSettings?(.lyrics) })
+            setPreferredContentSize(Self.loadingContentSize)
+            return
+        }
+
+        if !engine.lines.isEmpty {
+            showSyncedLyrics(engine.lines)
+            setPreferredContentSize(Self.standardContentSize)
+            highlight(engine.currentLineIndex)
+            return
+        }
+
+        if let plain = engine.current?.plain, engine.current?.synced == false {
+            showPlainLyrics(plain)
+            setPreferredContentSize(Self.standardContentSize)
+            return
+        }
+
+        let hasAlternatives = engine.candidates.count > 1
+        showState(symbol: "text.badge.xmark", title: "No Synced Lyrics Found",
+                  detail: hasAlternatives
+                    ? "Other matches are available. Compare them before choosing one."
+                    : "Reload this song or choose another provider in Lyrics Settings.",
+                  primary: hasAlternatives ? "Choose Another Match…" : "Reload Lyrics",
+                  primaryAction: { [weak self] in
+                      guard let self else { return }
+                      hasAlternatives ? self.showMatchPicker() : self.onReloadLyrics?()
+                  },
+                  secondary: "Lyrics Settings…", secondaryAction: { [weak self] in self?.onShowSettings?(.lyrics) })
+        setPreferredContentSize(Self.loadingContentSize)
+    }
+
+    private func updateHeader() {
+        guard let engine else { return }
+        if let nowPlaying = engine.nowPlaying {
+            titleLabel.stringValue = nowPlaying.title
+            titleLabel.toolTip = nowPlaying.title
+            artistLabel.stringValue = nowPlaying.artist
+            let playbackState = nowPlaying.isPlaying ? "" : " · paused"
+            sourceLabel.stringValue = engine.current.map {
+                "\($0.source) · \($0.synced ? "synced" : "text only")\(playbackState)"
+            } ?? (nowPlaying.isPlaying ? "" : "Paused")
+            artwork.setAccessibilityLabel("Album artwork for \(nowPlaying.album)")
+            loadArtwork(nowPlaying.artworkURL)
+        } else {
+            titleLabel.stringValue = "Lyrbar"
+            titleLabel.toolTip = nil
+            artistLabel.stringValue = accountState == .ready ? "Spotify lyrics at a glance" : "Complete setup to begin"
+            sourceLabel.stringValue = ""
+            artwork.image = Self.placeholder
+            artwork.setAccessibilityLabel("Lyrbar")
+            artURLLoaded = nil
+        }
     }
 
     private func updateTransport() {
         guard isViewLoaded, let engine else { return }
-        let np = engine.nowPlaying
-        let active = (np != nil) && !engine.isSuspended
-        transportRow.isHidden = !active
-        progressRow.isHidden = !active
+        let nowPlaying = engine.nowPlaying
+        transportSection.isHidden = nowPlaying == nil || engine.isSuspended
+        let isPlaying = nowPlaying?.isPlaying ?? false
+        let actionTitle = isPlaying ? "Pause" : "Play"
+        let symbol = isPlaying ? "pause.fill" : "play.fill"
+        let config = NSImage.SymbolConfiguration(pointSize: 19, weight: .medium)
+        playPauseButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: actionTitle)?
+            .withSymbolConfiguration(config)
+        playPauseButton.toolTip = actionTitle
+        playPauseButton.setAccessibilityLabel(actionTitle)
 
-        let playing = np?.isPlaying ?? false
-        let cfg = NSImage.SymbolConfiguration(pointSize: 19, weight: .medium)
-        playPauseButton.image = NSImage(systemSymbolName: playing ? "pause.fill" : "play.fill",
-                                        accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
-
-        if let np, np.durationMs > 0 {
-            let pos = max(0, min(engine.playbackPosition(), np.durationMs))
-            progressBar.fraction = CGFloat(pos) / CGFloat(np.durationMs)
-            elapsedLabel.stringValue = Self.mmss(pos)
-            durationLabel.stringValue = Self.mmss(np.durationMs)
-        } else {
-            progressBar.fraction = 0
+        guard let nowPlaying, nowPlaying.durationMs > 0 else {
+            progressSlider.update(fraction: 0, durationMs: 0)
             elapsedLabel.stringValue = "0:00"
             durationLabel.stringValue = "0:00"
-        }
-    }
-
-    private static func mmss(_ ms: Int) -> String {
-        let s = max(0, ms) / 1000
-        return String(format: "%d:%02d", s / 60, s % 60)
-    }
-
-    private static func truncate(_ text: String, toWidth width: CGFloat, font: NSFont) -> String {
-        let attributes: [NSAttributedString.Key: Any] = [.font: font]
-        guard (text as NSString).size(withAttributes: attributes).width > width else { return text }
-        var low = 0
-        var high = text.count
-        var best = "..."
-        while low <= high {
-            let mid = (low + high) / 2
-            let candidate = String(text.prefix(mid)) + "..."
-            if (candidate as NSString).size(withAttributes: attributes).width <= width {
-                best = candidate
-                low = mid + 1
-            } else {
-                high = mid - 1
-            }
-        }
-        return best
-    }
-
-    // MARK: Reload
-
-    /// Rebuild the line list from the engine's current candidate.
-    func reload() {
-        guard isViewLoaded, let engine else { return }
-        rows.forEach { $0.removeFromSuperview() }
-        rows.removeAll()
-        highlightedRowIndex = nil
-        stack.arrangedSubviews.forEach { stack.removeArrangedSubview($0); $0.removeFromSuperview() }
-
-        providerPopup.selectItem(at: LyricsProviderKind.allCases.firstIndex(of: Settings.shared.provider) ?? 0)
-        widthSlider.setValue(Settings.shared.width)
-        offsetSlider.setValue(Double(engine.currentOffsetMs))
-        offsetSlider.isEnabled = engine.nowPlaying != nil
-        nextButton.isEnabled = engine.candidates.count > 1
-        trashButton.isEnabled = engine.current != nil
-        updateUpNext(engine.isSuspended ? nil : engine.upNext)
-        updateTransport()
-
-        if engine.isSuspended {
-            titleLabel.stringValue = "Paused"
-            artistLabel.stringValue = ""
-            sourceLabel.stringValue = ""
-            artwork.image = Self.placeholder
-            artURLLoaded = nil
-            scrollView.isHidden = true
-            emptyLabel.isHidden = false
-            emptyLabel.stringValue = "Syncing paused after 10 minutes idle."
-            resumeButton.isHidden = false
             return
         }
-        resumeButton.isHidden = true
+        guard !progressSlider.isUserScrubbing else { return }
+        let position = max(0, min(engine.playbackPosition(), nowPlaying.durationMs))
+        progressSlider.update(fraction: CGFloat(position) / CGFloat(nowPlaying.durationMs),
+                              durationMs: nowPlaying.durationMs)
+        elapsedLabel.stringValue = playbackTimeDescription(position)
+        durationLabel.stringValue = playbackTimeDescription(nowPlaying.durationMs)
+    }
 
-        if let np = engine.nowPlaying {
-            titleLabel.stringValue = Self.truncate(np.title, toWidth: 328, font: titleLabel.font ?? .systemFont(ofSize: 15, weight: .bold))
-            titleLabel.toolTip = np.title
-            artistLabel.stringValue = np.artist
-            sourceLabel.stringValue = engine.current.map { c in
-                c.synced ? "\(c.source) · synced" : "\(c.source) · text only"
-            } ?? ""
-            loadArtwork(np.artworkURL)
+    private func previewScrub(_ fraction: CGFloat) {
+        guard let duration = engine?.nowPlaying?.durationMs, duration > 0 else { return }
+        elapsedLabel.stringValue = playbackTimeDescription(Int(fraction * CGFloat(duration)))
+    }
+
+    private func commitScrub(_ fraction: CGFloat) {
+        guard let duration = engine?.nowPlaying?.durationMs, duration > 0 else { return }
+        onSeek?(Int(fraction * CGFloat(duration)))
+    }
+
+    private func updateIssueBanner(for state: LyricsEngineState) {
+        let issue: UserFacingIssue?
+        let lastUpdated: Date?
+        switch state {
+        case .stale(let date, let value) where engine?.nowPlaying != nil:
+            issue = value
+            lastUpdated = date
+        case .failed(let value) where engine?.nowPlaying != nil:
+            issue = value
+            lastUpdated = nil
+        default:
+            issue = nil
+            lastUpdated = nil
+        }
+        guard let issue else {
+            issueBanner.isHidden = true
+            return
+        }
+        let suffix: String
+        if let lastUpdated {
+            let seconds = max(0, Int(Date().timeIntervalSince(lastUpdated)))
+            suffix = " · last updated \(seconds)s ago"
         } else {
-            titleLabel.stringValue = "Nothing playing"
-            titleLabel.toolTip = nil
-            artistLabel.stringValue = ""
-            sourceLabel.stringValue = ""
-            artwork.image = Self.placeholder
-            artURLLoaded = nil
+            suffix = ""
         }
+        issueLabel.stringValue = "\(issue.title)\(suffix)\n\(issue.message)"
+        issueLabel.toolTip = issue.message
+        issueRetryButton.title = issue.recoveryTitle ?? "Retry"
+        issueRetryButton.isHidden = issue.recoveryTitle == nil
+        issueBanner.isHidden = false
+    }
 
-        let lines = engine.lines
-        if lines.isEmpty {
-            if let plain = engine.current?.plain, engine.current?.synced == false {
-                scrollView.isHidden = false
-                emptyLabel.isHidden = true
-                let row = LyricRowView(line: LyricLine(timeMs: 0, text: plain))
-                stack.addArrangedSubview(row)
-                row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-                rows.append(row)
-            } else {
-                scrollView.isHidden = true
-                emptyLabel.isHidden = false
-                if engine.nowPlaying == nil {
-                    emptyLabel.stringValue = "Play something in Spotify…"
-                } else if engine.isLoadingLyrics {
-                    emptyLabel.stringValue = "Loading lyrics…"
-                } else {
-                    emptyLabel.stringValue = "No lyrics found.\nTap “Next match” or switch provider below."
-                }
-            }
-            return
+    private func renderAccountState() {
+        switch accountState {
+        case .needsClientID:
+            showState(symbol: "key", title: "Finish Spotify Setup",
+                      detail: "Add the Client ID from your Spotify developer app. Your secret is never required.",
+                      primary: "Open Account Settings…", primaryAction: { [weak self] in self?.onShowSettings?(.account) },
+                      secondary: "How to Get a Client ID", secondaryAction: { [weak self] in self?.onHelp?() })
+        case .needsLogin:
+            showState(symbol: "person.crop.circle.badge.plus", title: "Connect Spotify",
+                      detail: "Authorize playback access to show synchronized lyrics.",
+                      primary: "Log In to Spotify…", primaryAction: { [weak self] in self?.onLogin?() },
+                      secondary: "Account Settings…", secondaryAction: { [weak self] in self?.onShowSettings?(.account) })
+        case .needsReauthorization:
+            showState(symbol: "person.crop.circle.badge.exclamationmark",
+                      title: "Reconnect Spotify",
+                      detail: "This version adds profile access only to verify playlist ownership during library builds. Approve it once to continue; existing credentials stay in Keychain until login succeeds.",
+                      primary: "Reconnect Spotify…", primaryAction: { [weak self] in self?.onLogin?() },
+                      secondary: "Account Settings…", secondaryAction: { [weak self] in self?.onShowSettings?(.account) })
+        case .authorizing:
+            showState(symbol: "safari", title: "Finish in Your Browser",
+                      detail: "Approve Spotify access within three minutes. Lyrbar is securely waiting on this Mac only.",
+                      primary: "Cancel Login", primaryAction: { [weak self] in self?.onCancelLogin?() },
+                      secondary: "Account Settings…", secondaryAction: { [weak self] in self?.onShowSettings?(.account) })
+        case .storageFailure(let issue):
+            showState(symbol: "key.slash", title: issue.title,
+                      detail: issue.message,
+                      primary: "Open Account Settings…",
+                      primaryAction: { [weak self] in self?.onShowSettings?(.account) })
+        case .ready:
+            break
         }
+    }
 
+    private func showIssueState(_ issue: UserFacingIssue) {
+        let primaryAction: (() -> Void)? = issue.category == .authentication
+            ? { [weak self] in self?.onLogin?() }
+            : { [weak self] in self?.onRetry?() }
+        let section: PreferencesSection?
+        switch issue.category {
+        case .authentication, .credentialStorage:
+            section = .account
+        case .storage:
+            section = .libraryPrivacy
+        default:
+            section = nil
+        }
+        showState(symbol: "exclamationmark.triangle", title: issue.title, detail: issue.message,
+                  primary: issue.recoveryTitle, primaryAction: primaryAction,
+                  secondary: "Open Settings…", secondaryAction: { [weak self] in self?.onShowSettings?(section) })
+    }
+
+    private func showState(symbol: String, title: String, detail: String,
+                           primary: String? = nil, primaryAction: (() -> Void)? = nil,
+                           secondary: String? = nil, secondaryAction: (() -> Void)? = nil) {
+        scrollView.isHidden = true
+        stateStack.isHidden = false
+        let config = NSImage.SymbolConfiguration(pointSize: 26, weight: .light)
+        stateIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config)
+        stateTitleLabel.stringValue = title
+        stateDetailLabel.stringValue = detail
+        statePrimaryAction = primaryAction
+        stateSecondaryAction = secondaryAction
+        primaryStateButton.title = primary ?? ""
+        primaryStateButton.isHidden = primary == nil
+        secondaryStateButton.title = secondary ?? ""
+        secondaryStateButton.isHidden = secondary == nil
+        returnToCurrentButton.isHidden = true
+    }
+
+    private func showSyncedLyrics(_ lines: [LyricLine]) {
         scrollView.isHidden = false
-        emptyLabel.isHidden = true
+        stateStack.isHidden = true
+        let size = CGFloat(UISettings.shared.lyricFontSize)
+        let alignment = UISettings.shared.lyricAlignment.appKitValue
         for line in lines {
-            let row = LyricRowView(line: line)
-            row.onClick = { [weak self] t in
-                self?.onSeek?(max(0, t - (self?.engine?.currentOffsetMs ?? 0)))
+            let row = LyricRowView(line: line, textSize: size, alignment: alignment)
+            row.onActivate = { [weak self] lyricTime in
+                guard let self, let engine = self.engine else { return }
+                self.onSeek?(LyricsTiming.playbackPosition(forLyricAt: lyricTime,
+                                                           effectiveOffsetMs: engine.effectiveOffsetMs,
+                                                           durationMs: engine.nowPlaying?.durationMs))
             }
-            stack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            lyricsStack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: lyricsStack.widthAnchor).isActive = true
             rows.append(row)
         }
-        highlight(engine.currentLineIndex)
+        returnToCurrentButton.isHidden = isFollowingLyrics
+    }
+
+    private func showPlainLyrics(_ plain: String) {
+        scrollView.isHidden = false
+        stateStack.isHidden = true
+        let label = NSTextField(wrappingLabelWithString: plain)
+        label.font = .systemFont(ofSize: CGFloat(UISettings.shared.lyricFontSize))
+        label.textColor = .labelColor
+        label.alignment = UISettings.shared.lyricAlignment.appKitValue
+        label.isSelectable = true
+        label.setAccessibilityLabel("Text-only lyrics")
+        lyricsStack.addArrangedSubview(label)
+        label.widthAnchor.constraint(equalTo: lyricsStack.widthAnchor, constant: -36).isActive = true
+        returnToCurrentButton.isHidden = true
+    }
+
+    private func clearLyrics() {
+        rows.removeAll()
+        highlightedRowIndex = nil
+        lyricsStack.arrangedSubviews.forEach {
+            lyricsStack.removeArrangedSubview($0)
+            $0.removeFromSuperview()
+        }
     }
 
     func highlight(_ index: Int?) {
         guard isViewLoaded else { return }
         if highlightedRowIndex != index {
-            if let old = highlightedRowIndex, rows.indices.contains(old) {
-                rows[old].setActive(false)
-            }
-            if let index, rows.indices.contains(index) {
-                rows[index].setActive(true)
-            }
+            if let old = highlightedRowIndex, rows.indices.contains(old) { rows[old].setActive(false) }
+            if let index, rows.indices.contains(index) { rows[index].setActive(true) }
             highlightedRowIndex = index
         }
-        guard let index, rows.indices.contains(index) else { return }
-        // Force a layout pass first: when the popover has just opened, the stack
-        // and clip view haven't been laid out yet, so their frames are still
-        // zero/stale and the scroll math below would clamp to the top. Resolving
-        // layout up front makes "open on the current line" land correctly.
+        guard isFollowingLyrics, let index, rows.indices.contains(index) else { return }
+        scrollToLine(index)
+    }
+
+    private func scrollToLine(_ index: Int) {
+        guard rows.indices.contains(index) else { return }
         view.layoutSubtreeIfNeeded()
         let row = rows[index]
-        let target = row.frame.midY - scrollView.contentView.bounds.height / 2
-        let maxY = max(0, stack.frame.height - scrollView.contentView.bounds.height)
-        let y = min(max(0, target), maxY)
-        scrollView.contentView.scroll(to: NSPoint(x: 0, y: y))
+        let visibleHeight = scrollView.contentView.bounds.height
+        let target = row.frame.midY - visibleHeight / 2
+        let maxY = max(0, lyricsStack.frame.height - visibleHeight)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: min(max(0, target), maxY)))
         scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
-    private func loadArtwork(_ urlStr: String?) {
-        guard let urlStr else {
+    private func pauseFollowingForManualScroll() {
+        guard !rows.isEmpty, isFollowingLyrics else { return }
+        isFollowingLyrics = false
+        returnToCurrentButton.isHidden = false
+    }
+
+    @objc private func userDidStartLiveScroll() {
+        pauseFollowingForManualScroll()
+    }
+
+    @objc private func returnToCurrentTapped() {
+        isFollowingLyrics = true
+        returnToCurrentButton.isHidden = true
+        if let index = highlightedRowIndex { scrollToLine(index) }
+    }
+
+    func applyAppearancePreferences() {
+        guard isViewLoaded else { return }
+        isFollowingLyrics = UISettings.shared.followLyrics
+        reload()
+    }
+
+    func updateUpNext(_ upNext: UpNext?) {
+        guard isViewLoaded else { return }
+        if let upNext {
+            upNextLabel.stringValue = "Up next · \(upNext.title) — \(upNext.artist)"
+            upNextLabel.toolTip = upNextLabel.stringValue
+            upNextLabel.setAccessibilityLabel(upNextLabel.stringValue)
+            upNextRow.isHidden = false
+        } else {
+            upNextRow.isHidden = true
+        }
+    }
+
+    private func setPreferredContentSize(_ size: NSSize) {
+        guard preferredContentSize != size else { return }
+        preferredContentSize = size
+        onPreferredContentSizeChange?(size)
+    }
+
+    private func showMatchPicker() {
+        guard let engine else { return }
+        matchPopover?.performClose(nil)
+        let controller = MatchPickerController(candidates: engine.candidates,
+                                               selectedIndex: engine.candidateIndex,
+                                               canUndo: undoTrackId == engine.nowPlaying?.trackId)
+        let picker = NSPopover()
+        picker.behavior = .transient
+        picker.contentViewController = controller
+        controller.onSelect = { [weak self, weak picker] index in
+            self?.onSelectMatch?(index)
+            picker?.performClose(nil)
+        }
+        controller.onWrong = { [weak self, weak picker] in
+            self?.rejectCurrentMatch()
+            picker?.performClose(nil)
+        }
+        controller.onUndo = { [weak self, weak picker] in
+            self?.undoWrongLyrics()
+            picker?.performClose(nil)
+        }
+        controller.onReload = { [weak self, weak picker] in
+            self?.onReloadLyrics?()
+            picker?.performClose(nil)
+        }
+        controller.onSettings = { [weak self, weak picker] in
+            picker?.performClose(nil)
+            self?.onShowSettings?(.lyrics)
+        }
+        matchPopover = picker
+        picker.show(relativeTo: fixLyricsButton.bounds, of: fixLyricsButton, preferredEdge: .maxY)
+    }
+
+    private func rejectCurrentMatch() {
+        guard let trackId = engine?.nowPlaying?.trackId, let current = engine?.current else { return }
+        guard onTrash?() == true else { return }
+        undoTrackId = trackId
+        undoFingerprint = current.fingerprint
+        undoRow.isHidden = false
+        undoButton.setAccessibilityLabel("Undo excluding the lyrics match")
+        NSAccessibility.post(element: undoRow, notification: .layoutChanged)
+        undoLabel.setAccessibilityValue("Lyrics match excluded. Undo is available.")
+        NSAccessibility.post(element: undoLabel, notification: .valueChanged)
+    }
+
+    /// Keeps correction from the quick menu reversible in the popover too.
+    func rejectCurrentMatchFromExternalAction() {
+        guard isViewLoaded else { return }
+        rejectCurrentMatch()
+    }
+
+    private func undoWrongLyrics() {
+        guard let trackId = undoTrackId,
+              trackId == engine?.nowPlaying?.trackId,
+              let fingerprint = undoFingerprint else { return }
+        guard onUndoWrongLyrics?(trackId, fingerprint) == true else { return }
+        hideUndo()
+    }
+
+    private func hideUndo() {
+        undoTrackId = nil
+        undoFingerprint = nil
+        undoRow.isHidden = true
+    }
+
+    private func loadArtwork(_ urlString: String?) {
+        guard let urlString else {
             artworkTask?.cancel()
             artworkTask = nil
             artwork.image = Self.placeholder
             artURLLoaded = nil
             return
         }
-        guard urlStr != artURLLoaded else { return }
+        guard urlString != artURLLoaded else { return }
         artworkTask?.cancel()
-        artURLLoaded = urlStr
+        artURLLoaded = urlString
         artwork.image = Self.placeholder
-        guard let url = URL(string: urlStr) else { return }
-        artworkTask = URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-            guard let data, let img = NSImage(data: data) else { return }
+        guard let url = URL(string: urlString) else { return }
+        artworkTask = AppNetwork.session.dataTask(with: url) { [weak self] data, _, _ in
+            guard let data, let image = NSImage(data: data) else { return }
             DispatchQueue.main.async {
-                guard let self, self.artURLLoaded == urlStr else { return }
+                guard let self, self.artURLLoaded == urlString else { return }
                 self.artworkTask = nil
-                self.artwork.image = img
+                self.artwork.image = image
             }
         }
         artworkTask?.resume()
     }
 
-    // MARK: Actions
+    private func showCopyLinkFeedback() {
+        copyFeedbackTimer?.invalidate()
+        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        copyLinkButton.image = NSImage(systemSymbolName: "checkmark",
+                                       accessibilityDescription: "Song link copied")?
+            .withSymbolConfiguration(config)
+        copyLinkButton.contentTintColor = AppAccentColor.current
+        copyLinkButton.toolTip = "Song link copied"
+        copyLinkButton.setAccessibilityLabel("Song link copied")
+        NSAccessibility.post(element: copyLinkButton, notification: .titleChanged)
+        copyFeedbackTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.resetCopyLinkButton() }
+        }
+    }
 
-    @objc private func nextTapped() { onNextMatch?() }
-    @objc private func trashTapped() { onTrash?() }
+    private func resetCopyLinkButton() {
+        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        copyLinkButton.image = NSImage(systemSymbolName: "link",
+                                       accessibilityDescription: "Copy Spotify Song Link")?
+            .withSymbolConfiguration(config)
+        copyLinkButton.contentTintColor = nil
+        copyLinkButton.toolTip = "Copy Spotify Song Link"
+        copyLinkButton.setAccessibilityLabel("Copy Spotify Song Link")
+        copyFeedbackTimer = nil
+    }
+
+    @objc private func primaryStateTapped() { statePrimaryAction?() }
+    @objc private func secondaryStateTapped() { stateSecondaryAction?() }
+    @objc private func retryTapped() {
+        let issue: UserFacingIssue?
+        switch engine?.state {
+        case .stale(_, let value), .failed(let value): issue = value
+        default: issue = nil
+        }
+        if issue?.category == .authentication {
+            onLogin?()
+        } else {
+            onRetry?()
+        }
+    }
+    @objc private func fixLyricsTapped() { showMatchPicker() }
     @objc private func deviceTapped() { onShowDevices?(deviceButton) }
-    @objc private func quitTapped() { onQuit?() }
-    @objc private func resumeTapped() { onResume?() }
+    @objc private func settingsTapped() { onShowSettings?(nil) }
     @objc private func prevTapped() { onPrevious?() }
     @objc private func playPauseTapped() { onPlayPause?() }
     @objc private func nextTrackTapped() { onNext?() }
-    @objc private func settingsTapped() { onShowSettings?(settingsButton) }
-
-    @objc private func providerChanged() {
-        let idx = providerPopup.indexOfSelectedItem
-        guard LyricsProviderKind.allCases.indices.contains(idx) else { return }
-        onProviderChange?(LyricsProviderKind.allCases[idx])
+    @objc private func undoWrongLyricsTapped() { undoWrongLyrics() }
+    @objc private func copyLinkTapped() {
+        if onCopySongLink?() == true { showCopyLinkFeedback() }
     }
 }

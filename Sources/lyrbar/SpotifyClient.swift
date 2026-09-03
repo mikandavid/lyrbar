@@ -2,8 +2,55 @@ import Foundation
 
 enum SpotifyError: LocalizedError {
     case http(Int, String)
+    case invalidResponse
+    case network(String)
+    case unauthorized
+    case forbidden(String)
+    case premiumRequired
+    case quotaExceeded
+    case noActiveDevice
+    case rateLimited(retryAfter: TimeInterval)
+    case decoding(String)
+
     var errorDescription: String? {
-        switch self { case .http(let c, let m): return "Spotify API error \(c): \(m)" }
+        switch self {
+        case .http(let code, let message):
+            return "Spotify API error \(code): \(message)"
+        case .invalidResponse:
+            return "Spotify returned an invalid response."
+        case .network(let message):
+            return "Could not reach Spotify: \(message)"
+        case .unauthorized:
+            return "Spotify authorization expired. Reconnect your account."
+        case .forbidden(let message):
+            return message.isEmpty ? "Spotify denied this action." : message
+        case .premiumRequired:
+            return "Spotify Premium is required to use the Spotify Web API."
+        case .quotaExceeded:
+            return "This Spotify developer account has reached its shared API quota."
+        case .noActiveDevice:
+            return "No active Spotify device. Start Spotify on a device and try again."
+        case .rateLimited(let retryAfter):
+            return "Spotify is busy. Try again in \(max(1, Int(retryAfter.rounded(.up)))) seconds."
+        case .decoding(let message):
+            return "Spotify returned data Lyrbar could not read: \(message)"
+        }
+    }
+}
+
+private actor SpotifyRateGate {
+    static let shared = SpotifyRateGate()
+    private var nextAllowed = Date.distantPast
+
+    func wait() async throws {
+        let delay = nextAllowed.timeIntervalSinceNow
+        if delay > 0 {
+            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+        }
+    }
+
+    func deferRequests(by delay: TimeInterval) {
+        nextAllowed = max(nextAllowed, Date().addingTimeInterval(delay))
     }
 }
 
@@ -11,6 +58,76 @@ enum SpotifyError: LocalizedError {
 final class SpotifyClient {
     private let auth: SpotifyAuth
     init(auth: SpotifyAuth) { self.auth = auth }
+
+    private struct APIResponse { var data: Data; var status: Int }
+
+    private func perform(_ request: URLRequest, allowing allowedStatuses: Set<Int> = [],
+                         maxRetries: Int = 2) async throws -> APIResponse {
+        var attempt = 0
+        // Retrying a skip command after a lost response can advance twice.
+        // GET and PUT requests used here are safe to repeat; POST is not.
+        let mayRetryNetworkFailure = request.httpMethod == nil
+            || request.httpMethod == "GET" || request.httpMethod == "PUT"
+        while true {
+            try Task.checkCancellation()
+            try await SpotifyRateGate.shared.wait()
+            let token = try await auth.validAccessToken()
+            var request = request
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            do {
+                let (data, response) = try await AppNetwork.session.data(for: request)
+                guard let http = response as? HTTPURLResponse else {
+                    throw SpotifyError.invalidResponse
+                }
+                if (200...299).contains(http.statusCode)
+                    || allowedStatuses.contains(http.statusCode) {
+                    return APIResponse(data: data, status: http.statusCode)
+                }
+                if http.statusCode == 429 {
+                    if case .quotaExceeded = classifySpotifyError(
+                        status: http.statusCode, data: data
+                    ) {
+                        throw SpotifyError.quotaExceeded
+                    }
+                    let delay = spotifyRetryDelay(http, attempt: attempt)
+                    await SpotifyRateGate.shared.deferRequests(by: delay)
+                    if attempt < maxRetries {
+                        try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                        attempt += 1
+                        continue
+                    }
+                    throw SpotifyError.rateLimited(retryAfter: delay)
+                }
+                if mayRetryNetworkFailure, (500...599).contains(http.statusCode),
+                   attempt < maxRetries {
+                    let delay = min(4, 0.5 * pow(2, Double(attempt)))
+                    try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    attempt += 1
+                    continue
+                }
+                throw classifySpotifyError(status: http.statusCode, data: data)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as SpotifyError {
+                throw error
+            } catch let error as AuthError {
+                throw error
+            } catch {
+                if mayRetryNetworkFailure, attempt < maxRetries, spotifyTransient(error) {
+                    let delay = min(4, 0.5 * pow(2, Double(attempt)))
+                    try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    attempt += 1
+                    continue
+                }
+                throw SpotifyError.network(error.localizedDescription)
+            }
+        }
+    }
+
+    private func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        do { return try JSONDecoder().decode(type, from: data) }
+        catch { throw SpotifyError.decoding(error.localizedDescription) }
+    }
 
     private struct CurrentlyPlaying: Decodable {
         struct Item: Decodable {
@@ -34,18 +151,11 @@ final class SpotifyClient {
     /// Fetches the currently playing track, or nil when nothing is playing
     /// (HTTP 204) or only an ad / non-track is active.
     func currentlyPlaying() async throws -> NowPlaying? {
-        let token = try await auth.validAccessToken()
         var req = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player/currently-playing")!)
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.timeoutInterval = 10
-
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { return nil }
-        if http.statusCode == 204 { return nil }
-        guard (200...299).contains(http.statusCode) else {
-            throw SpotifyError.http(http.statusCode, String(data: data, encoding: .utf8) ?? "")
-        }
-        let cp = try JSONDecoder().decode(CurrentlyPlaying.self, from: data)
+        let response = try await perform(req, allowing: [204])
+        if response.status == 204 { return nil }
+        let cp = try decode(CurrentlyPlaying.self, from: response.data)
         guard let item = cp.item, let id = item.id else { return nil }
 
         // Pick the artwork closest to the size we render (~160px).
@@ -83,13 +193,10 @@ final class SpotifyClient {
     /// The next few items in the playback queue, used to pre-load lyrics so the
     /// next track's words are ready the instant it starts.
     func upcoming(limit: Int) async throws -> [QueuedTrack] {
-        let token = try await auth.validAccessToken()
         var req = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player/queue")!)
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.timeoutInterval = 10
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return [] }
-        let q = try JSONDecoder().decode(QueueResp.self, from: data)
+        let response = try await perform(req)
+        let q = try decode(QueueResp.self, from: response.data)
         var out: [QueuedTrack] = []
         for item in (q.queue ?? []) {
             guard let id = item.id, let name = item.name,
@@ -126,21 +233,18 @@ final class SpotifyClient {
     }
     private struct ItemsResp: Decodable { var items: [APITrack]? }
     private struct WrappedResp: Decodable {
-        struct Wrap: Decodable { var track: APITrack? }
+        struct Wrap: Decodable {
+            var track: APITrack?
+            var item: APITrack?
+            var resolved: APITrack? { item ?? track }
+        }
         var items: [Wrap]?
     }
 
     private func authedGET(_ url: URL) async throws -> Data {
-        let token = try await auth.validAccessToken()
         var req = URLRequest(url: url)
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.timeoutInterval = 15
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-            throw SpotifyError.http(code, String(data: data, encoding: .utf8) ?? "")
-        }
-        return data
+        return try await perform(req).data
     }
 
     /// Top tracks for an affinity window: short_term (~4wk), medium_term (~6mo),
@@ -149,15 +253,45 @@ final class SpotifyClient {
         var c = URLComponents(string: "https://api.spotify.com/v1/me/top/tracks")!
         c.queryItems = [.init(name: "time_range", value: timeRange), .init(name: "limit", value: String(limit))]
         let data = try await authedGET(c.url!)
-        return (try JSONDecoder().decode(ItemsResp.self, from: data).items ?? []).compactMap(\.queued)
+        return (try decode(ItemsResp.self, from: data).items ?? []).compactMap(\.queued)
     }
 
-    /// One page of the user's Liked Songs.
-    func savedTracks(limit: Int = 50, offset: Int = 0) async throws -> [QueuedTrack] {
+    struct QueuedTrackPage {
+        let tracks: [QueuedTrack]
+        /// Number of raw Spotify items consumed, including unavailable/local
+        /// entries that cannot become lyric queries.
+        let rawItemCount: Int
+    }
+
+    struct TrackScan {
+        let tracks: [QueuedTrack]
+        let rawItemCount: Int
+        let nextOffset: Int
+        let reachedEnd: Bool
+    }
+
+    struct SavedAlbumScan {
+        let tracks: [QueuedTrack]
+        let rawTrackCount: Int
+        let nextAlbumOffset: Int
+        let nextTrackOffset: Int
+        let reachedEnd: Bool
+    }
+
+    /// One page of the user's Liked Songs. Cursor advancement must use
+    /// `rawItemCount`, not the compacted valid-track count.
+    func savedTracksPage(limit: Int = 50, offset: Int = 0) async throws -> QueuedTrackPage {
         var c = URLComponents(string: "https://api.spotify.com/v1/me/tracks")!
         c.queryItems = [.init(name: "limit", value: String(limit)), .init(name: "offset", value: String(offset))]
         let data = try await authedGET(c.url!)
-        return (try JSONDecoder().decode(WrappedResp.self, from: data).items ?? []).compactMap { $0.track?.queued }
+        let items = try decode(WrappedResp.self, from: data).items ?? []
+        return QueuedTrackPage(
+            tracks: items.compactMap { $0.resolved?.queued },
+            rawItemCount: items.count)
+    }
+
+    func savedTracks(limit: Int = 50, offset: Int = 0) async throws -> [QueuedTrack] {
+        try await savedTracksPage(limit: limit, offset: offset).tracks
     }
 
     /// The last (up to 50) recently played tracks — the API's hard limit.
@@ -165,64 +299,141 @@ final class SpotifyClient {
         var c = URLComponents(string: "https://api.spotify.com/v1/me/player/recently-played")!
         c.queryItems = [.init(name: "limit", value: String(limit))]
         let data = try await authedGET(c.url!)
-        return (try JSONDecoder().decode(WrappedResp.self, from: data).items ?? []).compactMap { $0.track?.queued }
+        return (try decode(WrappedResp.self, from: data).items ?? []).compactMap { $0.resolved?.queued }
     }
 
     struct PlaylistRef { let id: String; let name: String; let ownerId: String }
 
+    struct PlaylistPage {
+        let playlists: [PlaylistRef]
+        let rawItemCount: Int
+    }
+
     private struct MeResp: Decodable { var id: String }
     func currentUserId() async throws -> String {
-        try JSONDecoder().decode(MeResp.self, from: try await authedGET(URL(string: "https://api.spotify.com/v1/me")!)).id
+        try decode(MeResp.self, from: try await authedGET(URL(string: "https://api.spotify.com/v1/me")!)).id
     }
 
-    /// All playlists in the user's library (owned + followed).
-    func playlists() async throws -> [PlaylistRef] {
+    /// One raw page of playlists in the user's library (owned + followed).
+    func playlistsPage(limit: Int = 50, offset: Int = 0) async throws -> PlaylistPage {
         struct Resp: Decodable {
-            struct PL: Decodable { struct Owner: Decodable { var id: String? }; var id: String?; var name: String?; var owner: Owner? }
+            struct PL: Decodable {
+                struct Owner: Decodable { var id: String? }
+                var id: String?
+                var name: String?
+                var owner: Owner?
+            }
             var items: [PL]?
         }
+        let pageSize = min(50, max(1, limit))
+        var components = URLComponents(string: "https://api.spotify.com/v1/me/playlists")!
+        components.queryItems = [.init(name: "limit", value: String(pageSize)),
+                                 .init(name: "offset", value: String(max(0, offset)))]
+        let raw = try decode(Resp.self,
+                             from: try await authedGET(components.url!)).items ?? []
+        let playlists = raw.compactMap { item -> PlaylistRef? in
+            guard let id = item.id else { return nil }
+            return PlaylistRef(id: id, name: item.name ?? "",
+                               ownerId: item.owner?.id ?? "")
+        }
+        return PlaylistPage(playlists: playlists, rawItemCount: raw.count)
+    }
+
+    /// Bounded compatibility helper. Library imports use a persisted page
+    /// cursor instead of restarting this aggregation at offset zero.
+    func playlists(limit: Int = 2_000,
+                   shouldContinue: @escaping () -> Bool = { true }) async throws -> [PlaylistRef] {
         var out: [PlaylistRef] = []
         var offset = 0
-        while offset < 2000 {
-            var c = URLComponents(string: "https://api.spotify.com/v1/me/playlists")!
-            c.queryItems = [.init(name: "limit", value: "50"), .init(name: "offset", value: String(offset))]
-            let page = try JSONDecoder().decode(Resp.self, from: try await authedGET(c.url!)).items ?? []
-            if page.isEmpty { break }
-            for p in page where p.id != nil {
-                out.append(PlaylistRef(id: p.id!, name: p.name ?? "", ownerId: p.owner?.id ?? ""))
-            }
-            if page.count < 50 { break }
-            offset += 50
+        let boundedLimit = max(0, limit)
+        while offset < boundedLimit {
+            try Task.checkCancellation()
+            guard shouldContinue() else { return out }
+            let pageSize = min(50, boundedLimit - offset)
+            let page = try await playlistsPage(limit: pageSize, offset: offset)
+            if page.rawItemCount == 0 { break }
+            out.append(contentsOf: page.playlists)
+            offset += page.rawItemCount
+            if page.rawItemCount < pageSize { break }
         }
         return out
     }
 
-    /// All tracks in a playlist (paginated).
-    func playlistTracks(_ id: String) async throws -> [QueuedTrack] {
+    /// Compatibility convenience for callers that do not need a resumable raw
+    /// cursor. Library imports use `playlistTracksScan` directly.
+    func playlistTracks(_ id: String, limit: Int = 5_000,
+                        shouldContinue: @escaping () -> Bool = { true }) async throws -> [QueuedTrack] {
+        try await playlistTracksScan(id, startOffset: 0, rawItemLimit: limit,
+                                     shouldContinue: shouldContinue).tracks
+    }
+
+    /// Scans at most `rawItemLimit` playlist rows, including unavailable/local
+    /// items. This makes the request bound independent of how many rows can be
+    /// converted into lyric queries.
+    func playlistTracksScan(_ id: String, startOffset: Int = 0,
+                            rawItemLimit: Int,
+                            shouldContinue: @escaping () -> Bool = { true }) async throws -> TrackScan {
         var out: [QueuedTrack] = []
-        var offset = 0
-        while offset < 10000 {
-            var c = URLComponents(string: "https://api.spotify.com/v1/playlists/\(id)/tracks")!
+        let maximumOffset = 100_000
+        var offset = min(max(0, startOffset), maximumOffset)
+        var rawItemCount = 0
+        var reachedEnd = false
+        let boundedLimit = max(0, rawItemLimit)
+        while offset < maximumOffset, rawItemCount < boundedLimit {
+            try Task.checkCancellation()
+            guard shouldContinue() else {
+                return TrackScan(tracks: out, rawItemCount: rawItemCount,
+                                 nextOffset: offset, reachedEnd: false)
+            }
+            let pageSize = min(50, boundedLimit - rawItemCount)
+            var c = URLComponents(string: "https://api.spotify.com/v1/playlists/\(id)/items")!
             c.queryItems = [
-                .init(name: "limit", value: "100"),
+                .init(name: "limit", value: String(pageSize)),
                 .init(name: "offset", value: String(offset)),
-                .init(name: "fields", value: "items(track(id,name,artists(name),album(name),duration_ms))"),
+                .init(name: "fields", value: "items(item(id,name,artists(name),album(name),duration_ms))"),
             ]
-            let page = try JSONDecoder().decode(WrappedResp.self, from: try await authedGET(c.url!)).items ?? []
-            if page.isEmpty { break }
-            out.append(contentsOf: page.compactMap { $0.track?.queued })
-            if page.count < 100 { break }
-            offset += 100
+            let page = try decode(WrappedResp.self, from: try await authedGET(c.url!)).items ?? []
+            if page.isEmpty {
+                reachedEnd = true
+                break
+            }
+            rawItemCount += page.count
+            out.append(contentsOf: page.compactMap { $0.resolved?.queued })
+            offset += page.count
+            if page.count < pageSize {
+                reachedEnd = true
+                break
+            }
         }
-        return out
+        if offset >= maximumOffset { reachedEnd = true }
+        return TrackScan(tracks: out, rawItemCount: rawItemCount,
+                         nextOffset: offset, reachedEnd: reachedEnd)
     }
 
-    /// Tracks from the user's saved albums.
-    func savedAlbumsTracks() async throws -> [QueuedTrack] {
+    /// Compatibility convenience for a scan beginning at the first album.
+    func savedAlbumsTracks(limit: Int = 5_000,
+                           shouldContinue: @escaping () -> Bool = { true }) async throws -> [QueuedTrack] {
+        try await savedAlbumsTracksScan(startAlbumOffset: 0, startTrackOffset: 0,
+                                        rawTrackLimit: limit, albumItemLimit: 50,
+                                        shouldContinue: shouldContinue).tracks
+    }
+
+    /// Scans saved albums with a two-dimensional continuation. Long albums are
+    /// paginated before advancing the album cursor, so a raw-track budget can
+    /// never silently skip the remainder of an album or fetched album page.
+    func savedAlbumsTracksScan(startAlbumOffset: Int = 0,
+                               startTrackOffset: Int = 0,
+                               rawTrackLimit: Int,
+                               albumItemLimit: Int,
+                               shouldContinue: @escaping () -> Bool = { true }) async throws -> SavedAlbumScan {
         struct Resp: Decodable {
             struct Item: Decodable {
                 struct Album: Decodable {
-                    struct Tracks: Decodable { var items: [APITrack]? }
+                    struct Tracks: Decodable {
+                        var items: [APITrack]?
+                        var total: Int?
+                    }
+                    var id: String?
                     var name: String?
                     var tracks: Tracks?
                 }
@@ -231,41 +442,137 @@ final class SpotifyClient {
             var items: [Item]?
         }
         var out: [QueuedTrack] = []
-        var offset = 0
-        while offset < 2000 {
-            var c = URLComponents(string: "https://api.spotify.com/v1/me/albums")!
-            c.queryItems = [.init(name: "limit", value: "50"), .init(name: "offset", value: String(offset))]
-            let page = try JSONDecoder().decode(Resp.self, from: try await authedGET(c.url!)).items ?? []
-            if page.isEmpty { break }
-            for it in page {
-                let albumName = it.album?.name ?? ""
-                for t in (it.album?.tracks?.items ?? []) {
-                    guard let id = t.id, let name = t.name, let arts = t.artists, !arts.isEmpty else { continue }
-                    out.append(QueuedTrack(id: id, query: TrackQuery(
-                        title: name, artist: arts.map(\.name).joined(separator: ", "),
-                        album: albumName, durationSec: (t.duration_ms ?? 0) / 1000)))
+        var albumOffset = max(0, startAlbumOffset)
+        var trackOffset = max(0, startTrackOffset)
+        var rawTrackCount = 0
+        var albumItemCount = 0
+        var reachedEnd = false
+        let boundedTrackLimit = max(0, rawTrackLimit)
+        let boundedAlbumLimit = max(0, albumItemLimit)
+
+        while rawTrackCount < boundedTrackLimit,
+              albumItemCount < boundedAlbumLimit {
+            try Task.checkCancellation()
+            guard shouldContinue() else {
+                return SavedAlbumScan(
+                    tracks: out, rawTrackCount: rawTrackCount,
+                    nextAlbumOffset: albumOffset, nextTrackOffset: trackOffset,
+                    reachedEnd: false)
+            }
+
+            var components = URLComponents(string: "https://api.spotify.com/v1/me/albums")!
+            components.queryItems = [.init(name: "limit", value: "1"),
+                                     .init(name: "offset", value: String(albumOffset))]
+            let page = try decode(
+                Resp.self, from: try await authedGET(components.url!)).items ?? []
+            guard let item = page.first else {
+                reachedEnd = true
+                break
+            }
+
+            albumItemCount += 1
+            guard let album = item.album else {
+                albumOffset += 1
+                trackOffset = 0
+                continue
+            }
+            let initialTracks = album.tracks?.items ?? []
+            let totalTracks = max(initialTracks.count,
+                                  max(0, album.tracks?.total ?? initialTracks.count))
+            var albumTrackOffset = min(trackOffset, totalTracks)
+
+            while albumTrackOffset < totalTracks,
+                  rawTrackCount < boundedTrackLimit {
+                try Task.checkCancellation()
+                guard shouldContinue() else {
+                    return SavedAlbumScan(
+                        tracks: out, rawTrackCount: rawTrackCount,
+                        nextAlbumOffset: albumOffset,
+                        nextTrackOffset: albumTrackOffset,
+                        reachedEnd: false)
+                }
+                let remaining = boundedTrackLimit - rawTrackCount
+                let rawTracks: [APITrack]
+                let requested: Int
+                if albumTrackOffset < initialTracks.count {
+                    requested = min(remaining,
+                                    initialTracks.count - albumTrackOffset)
+                    rawTracks = Array(initialTracks[
+                        albumTrackOffset..<(albumTrackOffset + requested)])
+                } else if let albumID = album.id {
+                    requested = min(50, remaining)
+                    var trackComponents = URLComponents(
+                        string: "https://api.spotify.com/v1/albums/\(albumID)/tracks")!
+                    trackComponents.queryItems = [
+                        .init(name: "limit", value: String(requested)),
+                        .init(name: "offset", value: String(albumTrackOffset)),
+                    ]
+                    rawTracks = try decode(
+                        ItemsResp.self,
+                        from: try await authedGET(trackComponents.url!)).items ?? []
+                } else {
+                    // No stable ID means the embedded portion is all that can
+                    // be retrieved; do not loop forever on malformed metadata.
+                    albumTrackOffset = totalTracks
+                    break
+                }
+
+                guard !rawTracks.isEmpty else {
+                    albumTrackOffset = totalTracks
+                    break
+                }
+                rawTrackCount += rawTracks.count
+                albumTrackOffset += rawTracks.count
+                for track in rawTracks {
+                    guard let id = track.id, let name = track.name,
+                          let artists = track.artists, !artists.isEmpty else { continue }
+                    out.append(QueuedTrack(
+                        id: id,
+                        query: TrackQuery(
+                            title: name,
+                            artist: artists.map(\.name).joined(separator: ", "),
+                            album: album.name ?? "",
+                            durationSec: (track.duration_ms ?? 0) / 1000)))
+                }
+                if rawTracks.count < requested {
+                    albumTrackOffset = totalTracks
                 }
             }
-            if page.count < 50 { break }
-            offset += 50
+
+            if albumTrackOffset < totalTracks {
+                trackOffset = albumTrackOffset
+                break
+            }
+            albumOffset += 1
+            trackOffset = 0
         }
-        return out
+
+        return SavedAlbumScan(
+            tracks: out, rawTrackCount: rawTrackCount,
+            nextAlbumOffset: albumOffset, nextTrackOffset: trackOffset,
+            reachedEnd: reachedEnd)
     }
 
     // MARK: Transport (Premium-only, like all Web API playback control)
 
-    func play() async { await playerCommand("play", method: "PUT") }
-    func pause() async { await playerCommand("pause", method: "PUT") }
-    func next() async { await playerCommand("next", method: "POST") }
-    func previous() async { await playerCommand("previous", method: "POST") }
+    /// Compatibility wrappers for background/menu actions that intentionally
+    /// do not present an error. Interactive UI should use the reporting forms.
+    func play() async { try? await playReportingErrors() }
+    func pause() async { try? await pauseReportingErrors() }
+    func next() async { try? await nextReportingErrors() }
+    func previous() async { try? await previousReportingErrors() }
 
-    private func playerCommand(_ path: String, method: String) async {
-        guard let token = try? await auth.validAccessToken() else { return }
+    func playReportingErrors() async throws { try await playerCommand("play", method: "PUT") }
+    func pauseReportingErrors() async throws { try await playerCommand("pause", method: "PUT") }
+    func nextReportingErrors() async throws { try await playerCommand("next", method: "POST") }
+    func previousReportingErrors() async throws { try await playerCommand("previous", method: "POST") }
+
+    private func playerCommand(_ path: String, method: String) async throws {
         var req = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player/\(path)")!)
         req.httpMethod = method
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("0", forHTTPHeaderField: "Content-Length")
-        _ = try? await URLSession.shared.data(for: req)
+        req.timeoutInterval = 10
+        _ = try await perform(req)
     }
 
     // MARK: Devices (Spotify Connect)
@@ -307,8 +614,12 @@ final class SpotifyClient {
 
     /// Lists the user's available Spotify Connect devices.
     func devices() async -> [Device] {
-        guard let data = try? await authedGET(URL(string: "https://api.spotify.com/v1/me/player/devices")!),
-              let resp = try? JSONDecoder().decode(DevicesResp.self, from: data) else { return [] }
+        (try? await devicesReportingErrors()) ?? []
+    }
+
+    func devicesReportingErrors() async throws -> [Device] {
+        let data = try await authedGET(URL(string: "https://api.spotify.com/v1/me/player/devices")!)
+        let resp = try decode(DevicesResp.self, from: data)
         return (resp.devices ?? []).compactMap { d in
             guard let id = d.id, let name = d.name else { return nil }
             return Device(id: id, name: name, type: d.type ?? "",
@@ -319,23 +630,73 @@ final class SpotifyClient {
     /// Moves playback to another device (Spotify Connect transfer). Keeps the
     /// current play/pause state.
     func transferPlayback(to deviceId: String) async {
-        guard let token = try? await auth.validAccessToken() else { return }
+        try? await transferPlaybackReportingErrors(to: deviceId)
+    }
+
+    func transferPlaybackReportingErrors(to deviceId: String) async throws {
         var req = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player")!)
         req.httpMethod = "PUT"
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["device_ids": [deviceId], "play": true])
-        _ = try? await URLSession.shared.data(for: req)
+        // Omitting `play` asks Spotify to retain the current playback state.
+        // Supplying `true` would unexpectedly start a paused session.
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["device_ids": [deviceId]])
+        req.timeoutInterval = 10
+        _ = try await perform(req)
     }
 
     /// Seeks playback to a position (used by click-to-seek in the popover).
     func seek(toMs ms: Int) async throws {
-        let token = try await auth.validAccessToken()
         var comps = URLComponents(string: "https://api.spotify.com/v1/me/player/seek")!
         comps.queryItems = [.init(name: "position_ms", value: String(max(0, ms)))]
         var req = URLRequest(url: comps.url!)
         req.httpMethod = "PUT"
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        _ = try? await URLSession.shared.data(for: req)
+        req.setValue("0", forHTTPHeaderField: "Content-Length")
+        req.timeoutInterval = 10
+        _ = try await perform(req)
+    }
+}
+
+private func spotifyRetryDelay(_ response: HTTPURLResponse, attempt: Int) -> TimeInterval {
+    if let value = response.value(forHTTPHeaderField: "Retry-After"),
+       let seconds = TimeInterval(value.trimmingCharacters(in: .whitespacesAndNewlines)) {
+        return min(60, max(0.25, seconds))
+    }
+    return min(30, pow(2, Double(attempt + 1)))
+}
+
+private func spotifyTransient(_ error: Error) -> Bool {
+    guard let urlError = error as? URLError else { return false }
+    return [.timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
+            .dnsLookupFailed, .notConnectedToInternet].contains(urlError.code)
+}
+
+private func classifySpotifyError(status: Int, data: Data) -> SpotifyError {
+    struct Envelope: Decodable {
+        struct Detail: Decodable {
+            var message: String?
+            var reason: String?
+        }
+        var error: Detail?
+        var reason: String?
+    }
+    let envelope = try? JSONDecoder().decode(Envelope.self, from: data)
+    let message = envelope?.error?.message
+        ?? String(data: data.prefix(512), encoding: .utf8)
+        ?? ""
+    let reason = (envelope?.reason ?? envelope?.error?.reason)?.uppercased() ?? ""
+    let combined = (reason + " " + message).uppercased()
+    switch status {
+    case 401:
+        return .unauthorized
+    case 403 where combined.contains("PREMIUM"):
+        return .premiumRequired
+    case 403:
+        return .forbidden(message)
+    case 429 where combined.contains("QUOTA_EXCEEDED"):
+        return .quotaExceeded
+    case 404 where combined.contains("DEVICE"):
+        return .noActiveDevice
+    default:
+        return .http(status, message.replacingOccurrences(of: "\n", with: " "))
     }
 }

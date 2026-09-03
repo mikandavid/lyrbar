@@ -9,26 +9,68 @@ func runCLI(_ args: [String]) -> Bool {
     guard let cmd = args.first else { return false }
     switch cmd {
     case "setup":
-        guard args.count >= 2, !args[1].isEmpty else {
+        guard args.count >= 2 else {
             FileHandle.standardError.write(Data("usage: lyrbar setup <spotify_client_id>\n".utf8))
             exit(2)
         }
-        Settings.shared.clientId = args[1].trimmingCharacters(in: .whitespacesAndNewlines)
-        print("Saved Spotify client id. Now run `lyrbar on` and click the menu bar item to log in.")
+        let newClientID = args[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newClientID.isEmpty else {
+            FileHandle.standardError.write(Data("usage: lyrbar setup <spotify_client_id>\n".utf8))
+            exit(2)
+        }
+        let oldClientID = (Settings.shared.clientId ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if newClientID != oldClientID {
+            do {
+                if try TokenStore.shared.loadThrowing() != nil {
+                    try TokenStore.shared.clearThrowing()
+                    print("Disconnected the Spotify account tied to the previous Client ID.")
+                }
+            } catch {
+                FileHandle.standardError.write(
+                    Data(("Could not change Client ID safely: " + error.localizedDescription + "\n").utf8)
+                )
+                exit(1)
+            }
+        }
+        Settings.shared.clientId = newClientID
+        print("Saved Spotify Client ID. Run `lyrbar on`, then open Lyrbar to connect Spotify.")
         exit(0)
     case "logout":
-        TokenStore.shared.clear()
-        print("Logged out (cleared stored Spotify tokens).")
-        exit(0)
+        do {
+            try TokenStore.shared.clearThrowing()
+            print("Logged out (cleared Spotify credentials from Keychain).")
+            exit(0)
+        } catch {
+            FileHandle.standardError.write(
+                Data(("Could not log out: " + error.localizedDescription + "\n").utf8)
+            )
+            exit(1)
+        }
     case "warmup":
         runWarmup()   // exits inside
     case "status-config":
         let hasClient = (Settings.shared.clientId?.isEmpty == false)
-        let hasToken = TokenStore.shared.load() != nil
-        print("clientId: \(hasClient ? "set" : "MISSING")")
-        print("loggedIn: \(hasToken ? "yes" : "no")")
-        print("redirectURI: \(Settings.shared.redirectURI)")
-        exit(0)
+        do {
+            let hasToken = try TokenStore.shared.loadThrowing() != nil
+            if let warning = TokenStore.shared.lastError {
+                FileHandle.standardError.write(
+                    Data(("warning: " + warning.localizedDescription + "\n").utf8)
+                )
+            }
+            print("clientId: \(hasClient ? "set" : "MISSING")")
+            print("credentials: \(hasToken ? "stored" : "missing")")
+            let authorization = !hasToken ? "not applicable"
+                : (Settings.shared.authorizationIsCurrent ? "current" : "reconnect required")
+            print("authorization: \(authorization)")
+            print("redirectURI: \(Settings.shared.redirectURI)")
+            exit(0)
+        } catch {
+            FileHandle.standardError.write(
+                Data(("credentials: error (" + error.localizedDescription + ")\n").utf8)
+            )
+            exit(1)
+        }
     default:
         return false
     }
@@ -39,29 +81,49 @@ func runWarmup() -> Never {
     guard Settings.shared.clientId?.isEmpty == false else {
         FileHandle.standardError.write(Data("No client id. Run `lyrbar setup <id>` first.\n".utf8)); exit(1)
     }
-    guard TokenStore.shared.load() != nil else {
-        FileHandle.standardError.write(Data("Not logged in. Run `lyrbar login` first.\n".utf8)); exit(1)
+    do {
+        guard try TokenStore.shared.loadThrowing() != nil else {
+            FileHandle.standardError.write(Data("Not connected. Run `lyrbar login` first.\n".utf8))
+            exit(1)
+        }
+        if let warning = TokenStore.shared.lastError {
+            FileHandle.standardError.write(
+                Data(("Could not safely prepare Spotify credentials: "
+                      + warning.localizedDescription + "\n").utf8)
+            )
+            exit(1)
+        }
+    } catch {
+        FileHandle.standardError.write(
+            Data(("Could not read Spotify credentials: " + error.localizedDescription + "\n").utf8)
+        )
+        exit(1)
+    }
+    guard Settings.shared.authorizationIsCurrent else {
+        FileHandle.standardError.write(
+            Data("Spotify permissions changed. Run `lyrbar login` to reconnect first.\n".utf8)
+        )
+        exit(1)
     }
     let client = SpotifyClient(auth: SpotifyAuth())
-    let sem = DispatchSemaphore(value: 0)
-    print("Building lyrics library… (this can take a while for large libraries)")
+    print("Building lyrics library… (up to 300 uncached tracks per run)")
     Task {
         let r = await LibraryBuilder.shared.run(
             client: client, store: .shared, kind: Settings.shared.provider
         ) { p in
             if p.total > 0, p.done % 20 == 0 || p.done == p.total {
-                print("  \(p.done)/\(p.total) lyrics fetched")
+                print("  \(p.done)/\(p.total) songs checked")
             } else if p.total == 0 {
                 print(p.phase)
             }
         }
-        print("Done. Added \(r.added) (scanned \(r.scanned)). Library now holds \(r.totalTracks) songs.")
+        print("Done. Cached lyrics for \(r.added) songs (checked \(r.scanned)). Library now holds \(r.totalTracks) songs.")
+        if r.deferred > 0 { print("Deferred \(r.deferred) tracks to a later run.") }
         if !r.sources.isEmpty { print("Sources: \(r.sources)") }
         if let note = r.note { print("Note: \(note)") }
-        sem.signal()
+        exit(r.unsuccessful ? 1 : 0)
     }
-    sem.wait()
-    exit(0)
+    dispatchMain()
 }
 
 if runCLI(argv) { /* exits inside */ }

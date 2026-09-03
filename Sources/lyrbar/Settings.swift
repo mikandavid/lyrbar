@@ -32,6 +32,7 @@ final class Settings {
         static let provider = "provider"
         static let port = "port"
         static let pollMs = "pollMs"
+        static let authorizationVersion = "authorizationVersion"
     }
 
     var clientId: String? {
@@ -81,7 +82,21 @@ final class Settings {
 
     var redirectURI: String { "http://127.0.0.1:\(port)/callback" }
 
-    static let scopes = "user-read-currently-playing user-read-playback-state user-modify-playback-state user-top-read user-library-read user-read-recently-played playlist-read-private playlist-read-collaborative"
+    /// Increment when a new required OAuth permission is introduced. Tokens
+    /// issued for older scope sets remain in Keychain until a successful
+    /// replacement login, but playback is paused so the UI can explain why.
+    static let currentAuthorizationVersion = 2
+
+    var authorizationVersion: Int {
+        get { defaults.integer(forKey: Keys.authorizationVersion) }
+        set { defaults.set(newValue, forKey: Keys.authorizationVersion) }
+    }
+
+    var authorizationIsCurrent: Bool {
+        authorizationVersion >= Self.currentAuthorizationVersion
+    }
+
+    static let scopes = "user-read-currently-playing user-read-playback-state user-modify-playback-state user-top-read user-library-read user-read-recently-played user-read-private playlist-read-private playlist-read-collaborative"
 }
 
 enum LyricsProviderKind: String, CaseIterable {

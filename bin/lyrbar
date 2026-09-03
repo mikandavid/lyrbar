@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # lyrbar — control script for the lyrbar menu bar app.
-#   lyrbar on|off|restart|status|logs|build|setup <id>|login|logout|install
+#   lyrbar on|off|restart|status|logs|build|setup <id>|login|logout|warmup|install
 set -euo pipefail
 
 # Resolve the repo root from this script's real location (handles symlinks).
@@ -39,19 +39,36 @@ latest_crash_report() {
 is_running() {
   [ -f "$PID_FILE" ] || return 1
   local pid; pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-  [ -n "${pid:-}" ] && kill -0 "$pid" 2>/dev/null
+  [ -n "${pid:-}" ] && kill -0 "$pid" 2>/dev/null || return 1
+  local command; command="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+  [[ "$command" == "$APP" || "$command" == "$APP "* ]]
+}
+
+is_any_swiftpm_binary_running() {
+  # Cover direct debug/release launches as well as the launcher-managed process.
+  pgrep -f "$ROOT/.build/(.*/)?(debug|release)/lyrbar([[:space:]]|$)" >/dev/null 2>&1
 }
 
 start() {
   if is_running; then echo "lyrbar is already running (pid $(cat "$PID_FILE"))."; return 0; fi
   ensure_built
+  local config_status config_status_exit=0 warning_line
+  config_status="$("$APP" status-config 2>&1)" || config_status_exit=$?
   nohup "$APP" >"$LOG_FILE" 2>&1 &
   echo $! > "$PID_FILE"
   sleep 0.4
   if is_running; then
     echo -e "${c_green}lyrbar is on.${c_off} Look for it in the menu bar."
-    if ! "$APP" status-config 2>/dev/null | grep -q "loggedIn: yes"; then
-      echo -e "${c_dim}Not logged in yet — click the menu bar item (or run 'lyrbar login').${c_off}"
+    if (( config_status_exit != 0 )); then
+      echo -e "${c_red}Could not read stored-credential status:${c_off} $config_status" >&2
+    else
+      warning_line="$(grep -m1 '^warning:' <<<"$config_status" || true)"
+      if [[ -n "$warning_line" ]]; then
+        echo -e "${c_red}${warning_line}${c_off}" >&2
+      fi
+      if ! grep -q "credentials: stored" <<<"$config_status"; then
+        echo -e "${c_dim}Not logged in yet — click the menu bar item (or run 'lyrbar login').${c_off}"
+      fi
     fi
   else
     echo -e "${c_red}lyrbar failed to start.${c_off} See: $LOG_FILE"; exit 1
@@ -77,26 +94,36 @@ case "${1:-}" in
   restart)    stop; sleep 0.3; start ;;
   status)
     if is_running; then echo -e "${c_green}running${c_off} (pid $(cat "$PID_FILE"))"; else echo "stopped"; fi
-    ensure_built; "$APP" status-config 2>/dev/null || true ;;
+    ensure_built; "$APP" status-config ;;
   logs)
-    touch "$LOG_FILE"
     CRASH_REPORT="$(latest_crash_report || true)"
-    echo "App log: $LOG_FILE"
+    echo "Streaming Lyrbar's privacy-redacted Unified Log (Ctrl-C to stop)."
     if [ -n "${CRASH_REPORT:-}" ]; then
       echo "Latest crash report: $CRASH_REPORT"
     fi
-    tail -n 50 -f "$LOG_FILE" ;;
+    log stream --style compact --predicate 'subsystem == "com.lyrbar.app"' ;;
   build)      build ;;
   setup)
-    shift; ensure_built; "$APP" setup "${1:-}" ;;
+    shift
+    setup_id="${1:-}"
+    if [[ -z "${setup_id//[[:space:]]/}" ]]; then
+      echo "usage: lyrbar setup <spotify_client_id>" >&2
+      exit 2
+    fi
+    stop >/dev/null 2>&1 || true; ensure_built; "$APP" setup "$setup_id" ;;
   login)
     # Restart into the GUI and force the auth flow.
     stop >/dev/null 2>&1 || true; ensure_built
     nohup "$APP" login >"$LOG_FILE" 2>&1 &
     echo $! > "$PID_FILE"
-    echo "Opening Spotify login in your browser…" ;;
+    echo "Starting Spotify login; the browser opens when the secure callback listener is ready…" ;;
   logout)     ensure_built; stop >/dev/null 2>&1 || true; "$APP" logout ;;
-  warmup)     ensure_built; "$APP" warmup ;;
+  warmup)
+    if is_any_swiftpm_binary_running; then
+      echo "A Lyrbar executable is running. Use Settings → Library & Privacy to update safely, or quit it first."
+      exit 1
+    fi
+    ensure_built; "$APP" warmup ;;
   install)
     TARGET="${2:-$HOME/.local/bin}"
     mkdir -p "$TARGET"
@@ -110,13 +137,13 @@ lyrbar — synced Spotify lyrics in your menu bar
   lyrbar on             build (if needed) and launch in the menu bar
   lyrbar off            quit the menu bar app
   lyrbar restart        restart it
-  lyrbar status         show running + login state
-  lyrbar logs           tail the log
+  lyrbar status         show launcher + stored-credential state
+  lyrbar logs           stream privacy-redacted Unified Logs
   lyrbar build          rebuild the release binary
   lyrbar setup <id>     save your Spotify Client ID
   lyrbar login          (re)run the Spotify browser login
   lyrbar logout         clear stored Spotify tokens
-  lyrbar warmup         pre-fetch lyrics for your top/liked/recent songs
+  lyrbar warmup         run a bounded local lyrics-library update
   lyrbar install [dir]  symlink this script onto your PATH (default ~/.local/bin)
 
 First run:
