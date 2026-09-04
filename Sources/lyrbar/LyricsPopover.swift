@@ -49,8 +49,14 @@ final class LyricRowView: NSButton {
         lyricLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
         lyricLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         lyricLabel.setAccessibilityElement(false)
+        let initialWrapWidth = LyricsPopoverController.standardContentSize.width
+            - horizontalInset * 2
+        lyricLabel.preferredMaxLayoutWidth = initialWrapWidth
+        lastWrapWidth = initialWrapWidth
         addSubview(lyricLabel)
         NSLayoutConstraint.activate([
+            widthAnchor.constraint(
+                lessThanOrEqualToConstant: LyricsPopoverController.standardContentSize.width),
             lyricLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: horizontalInset),
             lyricLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -horizontalInset),
             lyricLabel.topAnchor.constraint(equalTo: topAnchor, constant: verticalInset),
@@ -120,9 +126,11 @@ final class LyricRowView: NSButton {
 
     private var resolvedWrapWidth: CGFloat {
         let laidOutWidth = bounds.width - horizontalInset * 2
-        if laidOutWidth > 0 { return laidOutWidth }
+        let maximumWidth = LyricsPopoverController.standardContentSize.width
+            - horizontalInset * 2
+        if laidOutWidth > 0 { return min(laidOutWidth, maximumWidth) }
         if lastWrapWidth > 0 { return lastWrapWidth }
-        return LyricsPopoverController.standardContentSize.width - horizontalInset * 2
+        return maximumWidth
     }
 
     override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
@@ -492,6 +500,14 @@ final class LyricsPopoverController: NSViewController {
         preferredContentSize = Self.compactContentSize
         let root = NSView(frame: NSRect(origin: .zero, size: preferredContentSize))
 
+        // NSPopover sizes its window from `preferredContentSize`, but AppKit can
+        // still enlarge the controller view to satisfy a descendant's fitting
+        // width. A long lyric then lays out in that wider, hidden view while the
+        // popover continues clipping at 420 points. Make the product's fixed
+        // popover width an explicit Auto Layout contract so wrapping determines
+        // row height instead of resizing the entire hierarchy.
+        root.widthAnchor.constraint(equalToConstant: Self.standardContentSize.width).isActive = true
+
         configureHeader()
         configureTransport()
         configureIssueBanner()
@@ -745,6 +761,7 @@ final class LyricsPopoverController: NSViewController {
         upNextLabel.font = .systemFont(ofSize: 11)
         upNextLabel.textColor = .secondaryLabelColor
         upNextLabel.lineBreakMode = .byTruncatingTail
+        upNextLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         upNextRow.orientation = .horizontal
         upNextRow.spacing = 5
         upNextRow.alignment = .centerY
@@ -1153,6 +1170,19 @@ final class LyricsPopoverController: NSViewController {
         scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
+#if DEBUG
+    /// Exercises the same replacement path as `reload()` without requiring a
+    /// network-backed engine state in layout regression tests.
+    func replaceSyncedLyricsForTesting(_ lines: [LyricLine]) {
+        _ = view
+        clearLyrics()
+        showSyncedLyrics(lines)
+    }
+
+    var lyricsScrollViewForTesting: NSScrollView { scrollView }
+    var lyricsRowsForTesting: [LyricRowView] { rows }
+#endif
+
     func highlight(_ index: Int?) {
         guard isViewLoaded else { return }
         if highlightedRowIndex != index {
@@ -1210,8 +1240,10 @@ final class LyricsPopoverController: NSViewController {
     }
 
     private func setPreferredContentSize(_ size: NSSize) {
-        guard preferredContentSize != size else { return }
-        preferredContentSize = size
+        if preferredContentSize != size { preferredContentSize = size }
+        // Reassert the requested size even when the state stays in the standard
+        // presentation. This repairs any window width AppKit may have derived
+        // from stale descendant fitting sizes during a previous song.
         onPreferredContentSizeChange?(size)
     }
 
