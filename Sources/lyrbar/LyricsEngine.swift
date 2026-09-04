@@ -109,9 +109,12 @@ final class LyricsEngine {
         invalidateTimers()
         isSuspended = true
         notPlayingSince = nil
-        pollTimer = Timer.scheduledTimer(withTimeInterval: idlePollInterval, repeats: true) { [weak self] _ in
-            Task { await self?.poll() }
-        }
+        // Suspension only disables the high-frequency work. Keep a lightweight
+        // wake timer on the main run loop's common modes so it continues while
+        // menus, popovers, or settings panels are tracking input. A successful
+        // check with active playback switches back to the normal cadence in
+        // `apply(_:)` below.
+        schedulePollTimer(every: idlePollInterval)
         state = .suspended
         setStatus("⏸ lyrbar paused — click to resume")
         delegate?.engineDidLoadLyrics()
@@ -130,13 +133,24 @@ final class LyricsEngine {
 
     private func scheduleTimers() {
         invalidateTimers()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: Double(Settings.shared.pollMs) / 1000.0,
-                                         repeats: true) { [weak self] _ in
-            Task { await self?.poll() }
-        }
-        tickTimer = Timer.scheduledTimer(withTimeInterval: activeTickInterval, repeats: true) { [weak self] _ in
+        schedulePollTimer(every: Double(Settings.shared.pollMs) / 1000.0)
+
+        let timer = Timer(timeInterval: activeTickInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        tickTimer = timer
+    }
+
+    /// Schedules both normal playback polls and suspended wake checks in common
+    /// run-loop modes. `Timer.scheduledTimer` uses only the default mode, which
+    /// can defer checks indefinitely while AppKit is tracking menus or modal UI.
+    private func schedulePollTimer(every interval: TimeInterval) {
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            Task { await self?.poll() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
     }
 
     private func invalidateTimers() {

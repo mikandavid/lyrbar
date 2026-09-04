@@ -7,11 +7,15 @@ private func playbackTimeDescription(_ milliseconds: Int) -> String {
 
 /// A lyric line is a real button so Full Keyboard Access and VoiceOver users can
 /// seek with the same control as pointer users.
-private final class LyricRowView: NSButton {
+final class LyricRowView: NSButton {
     let timeMs: Int
     private let lyricText: String
     private let textSize: CGFloat
     private let textAlignment: NSTextAlignment
+    private let lyricLabel = NSTextField(wrappingLabelWithString: "")
+    private let horizontalInset: CGFloat = 18
+    private let verticalInset: CGFloat = 6
+    private var lastWrapWidth: CGFloat = 0
     var onActivate: ((Int) -> Void)?
 
     init(line: LyricLine, textSize: CGFloat, alignment: NSTextAlignment) {
@@ -26,12 +30,33 @@ private final class LyricRowView: NSButton {
         bezelStyle = .regularSquare
         isBordered = false
         focusRingType = .exterior
-        cell?.wraps = true
-        cell?.lineBreakMode = .byWordWrapping
         setButtonType(.momentaryChange)
+        title = ""
         translatesAutoresizingMaskIntoConstraints = false
         setContentHuggingPriority(.defaultLow, for: .horizontal)
         setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        // NSButton's attributed title contributes its unwrapped width to the
+        // button's intrinsic size. In an NSScrollView document that can make a
+        // long lyric expand the entire document beyond the clip view. Keep the
+        // native button for activation/focus/accessibility, but render its text
+        // in a label whose width is explicitly bounded by the button.
+        lyricLabel.translatesAutoresizingMaskIntoConstraints = false
+        lyricLabel.maximumNumberOfLines = 0
+        lyricLabel.lineBreakMode = .byWordWrapping
+        lyricLabel.cell?.wraps = true
+        lyricLabel.cell?.usesSingleLineMode = false
+        lyricLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        lyricLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        lyricLabel.setAccessibilityElement(false)
+        addSubview(lyricLabel)
+        NSLayoutConstraint.activate([
+            lyricLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: horizontalInset),
+            lyricLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -horizontalInset),
+            lyricLabel.topAnchor.constraint(equalTo: topAnchor, constant: verticalInset),
+            lyricLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -verticalInset),
+        ])
+
         setAccessibilityLabel(lyricText)
         setAccessibilityHelp("Seek playback to \(playbackTimeDescription(timeMs)).")
         setAccessibilityIdentifier("lyric-line-\(timeMs)")
@@ -51,7 +76,7 @@ private final class LyricRowView: NSButton {
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = textAlignment
         paragraph.lineBreakMode = .byWordWrapping
-        attributedTitle = NSAttributedString(
+        lyricLabel.attributedStringValue = NSAttributedString(
             string: lyricText,
             attributes: [
                 .font: NSFont.systemFont(ofSize: textSize, weight: active ? .semibold : .regular),
@@ -59,9 +84,46 @@ private final class LyricRowView: NSButton {
                 .paragraphStyle: paragraph,
             ]
         )
+        invalidateIntrinsicContentSize()
     }
 
     @objc private func activateLine() { onActivate?(timeMs) }
+
+    /// A lyric row deliberately has no intrinsic width. Its width always comes
+    /// from the scroll view, while its height is measured for that width.
+    override var intrinsicContentSize: NSSize {
+        let wrapWidth = max(1, resolvedWrapWidth)
+        let textBounds = lyricLabel.attributedStringValue.boundingRect(
+            with: NSSize(width: wrapWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading]
+        )
+        return NSSize(
+            width: NSView.noIntrinsicMetric,
+            height: max(1, ceil(textBounds.height)) + verticalInset * 2
+        )
+    }
+
+    override func layout() {
+        let wrapWidth = resolvedWrapWidth
+        if wrapWidth > 0, abs(wrapWidth - lastWrapWidth) > 0.5 {
+            lastWrapWidth = wrapWidth
+            lyricLabel.preferredMaxLayoutWidth = wrapWidth
+            invalidateIntrinsicContentSize()
+        }
+        super.layout()
+    }
+
+    /// The label must not intercept pointer events intended for the button.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
+    private var resolvedWrapWidth: CGFloat {
+        let laidOutWidth = bounds.width - horizontalInset * 2
+        if laidOutWidth > 0 { return laidOutWidth }
+        if lastWrapWidth > 0 { return lastWrapWidth }
+        return LyricsPopoverController.standardContentSize.width - horizontalInset * 2
+    }
 
     override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
 }
@@ -601,6 +663,8 @@ final class LyricsPopoverController: NSViewController {
         lyricsStack.alignment = .centerX
         lyricsStack.spacing = 2
         lyricsStack.translatesAutoresizingMaskIntoConstraints = false
+        lyricsStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        lyricsStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.contentView = VerticalOnlyClipView()
         scrollView.documentView = lyricsStack
@@ -807,7 +871,7 @@ final class LyricsPopoverController: NSViewController {
         switch engine.state {
         case .suspended:
             showState(symbol: "pause.circle", title: "Syncing paused",
-                      detail: "Lyrbar paused after ten minutes without active playback.",
+                      detail: "Lyrbar paused after ten minutes without active playback. It checks Spotify every two minutes and resumes automatically when playback starts.",
                       primary: "Resume Syncing", primaryAction: { [weak self] in self?.onResume?() },
                       secondary: "Open Spotify", secondaryAction: { [weak self] in self?.onOpenSpotify?() })
             setPreferredContentSize(Self.compactContentSize)
@@ -1064,6 +1128,13 @@ final class LyricsPopoverController: NSViewController {
         label.textColor = .labelColor
         label.alignment = UISettings.shared.lyricAlignment.appKitValue
         label.isSelectable = true
+        label.maximumNumberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
+        label.cell?.wraps = true
+        label.cell?.usesSingleLineMode = false
+        label.preferredMaxLayoutWidth = Self.standardContentSize.width - 36
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         label.setAccessibilityLabel("Text-only lyrics")
         lyricsStack.addArrangedSubview(label)
         label.widthAnchor.constraint(equalTo: lyricsStack.widthAnchor, constant: -36).isActive = true
@@ -1077,6 +1148,9 @@ final class LyricsPopoverController: NSViewController {
             lyricsStack.removeArrangedSubview($0)
             $0.removeFromSuperview()
         }
+        lyricsStack.invalidateIntrinsicContentSize()
+        scrollView.contentView.scroll(to: .zero)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
     func highlight(_ index: Int?) {

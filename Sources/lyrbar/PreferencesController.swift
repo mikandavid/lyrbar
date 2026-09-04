@@ -1,6 +1,6 @@
 import AppKit
 
-enum PreferencesSection: Int {
+enum PreferencesSection: Int, CaseIterable {
     case general
     case appearance
     case lyrics
@@ -224,26 +224,26 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
 
     private func configureTabs() {
         tabs.tabStyle = .toolbar
-        tabs.addChild(page(title: "General",
-                           symbol: "gear",
-                           introduction: "Core behavior and startup options.",
-                           controls: generalControls()))
-        tabs.addChild(page(title: "Appearance",
-                           symbol: "textformat",
-                           introduction: "Tune the glanceable menu bar and full-lyrics view.",
-                           controls: appearanceControls()))
-        tabs.addChild(page(title: "Lyrics",
-                           symbol: "music.mic",
-                           introduction: "Choose sources and correct lyric timing.",
-                           controls: lyricsControls()))
-        tabs.addChild(page(title: "Library & Privacy",
-                           symbol: "externaldrive",
-                           introduction: "Understand and control what Lyrbar stores and sends.",
-                           controls: libraryControls()))
-        tabs.addChild(page(title: "Account",
-                           symbol: "person.crop.circle",
-                           introduction: "Connect your own Spotify developer application.",
-                           controls: accountControls()))
+        addTab(title: "General",
+               symbol: "gear",
+               introduction: "Core behavior and startup options.",
+               controls: generalControls())
+        addTab(title: "Appearance",
+               symbol: "textformat",
+               introduction: "Tune the glanceable menu bar and full-lyrics view.",
+               controls: appearanceControls())
+        addTab(title: "Lyrics",
+               symbol: "music.mic",
+               introduction: "Choose sources and correct lyric timing.",
+               controls: lyricsControls())
+        addTab(title: "Library & Privacy",
+               symbol: "externaldrive",
+               introduction: "Understand and control what Lyrbar stores and sends.",
+               controls: libraryControls())
+        addTab(title: "Account",
+               symbol: "person.crop.circle",
+               introduction: "Connect your own Spotify developer application.",
+               controls: accountControls())
     }
 
     private func generalControls() -> [NSView] {
@@ -405,11 +405,22 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
                 sectionLabel("Permissions & Security"), permissions, security]
     }
 
-    private func page(title: String, symbol: String, introduction: String,
+    private func addTab(title: String, symbol: String, introduction: String,
+                        controls: [NSView]) {
+        let controller = page(title: title, introduction: introduction,
+                              controls: controls)
+        let item = NSTabViewItem(viewController: controller)
+        item.label = title
+        item.image = NSImage(systemSymbolName: symbol,
+                             accessibilityDescription: "\(title) settings")
+        item.image?.isTemplate = true
+        tabs.addTabViewItem(item)
+    }
+
+    private func page(title: String, introduction: String,
                       controls: [NSView]) -> NSViewController {
         let controller = NSViewController()
         controller.title = title
-        _ = symbol // retained so app-bundle toolbar artwork can be added at packaging time
 
         let heading = NSTextField(labelWithString: title)
         heading.font = .systemFont(ofSize: 20, weight: .semibold)
