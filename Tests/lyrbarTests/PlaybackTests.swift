@@ -112,6 +112,59 @@ final class PlaybackTests: XCTestCase {
         for key in ["x", "c", "v", "a", "z", "w", "q"] { XCTAssertTrue(keys.contains(key), key) }
     }
 
+    func testTheBirdIsMadeOfEqualBarsOnOneFloor() {
+        for index in LyrebirdArt.bars.indices {
+            let bar = LyrebirdArt.bar(index)
+            XCTAssertTrue(LyrebirdArt.bounds.contains(bar))
+            XCTAssertEqual(bar.maxY, LyrebirdArt.floor)
+            XCTAssertEqual(bar.width, LyrebirdArt.barWidth)
+        }
+        XCTAssertTrue(LyrebirdArt.bar(0).contains(LyrebirdArt.eye))
+        XCTAssertTrue(LyrebirdArt.bounds.contains(LyrebirdArt.beakPath.boundingBoxOfPath))
+    }
+
+    @MainActor
+    func testAWrappedLineFillsFromItsFirstRow() throws {
+        let row = LyricRowView(line: LyricLine(timeMs: 0, text: "a line that is long enough to wrap"),
+                               textSize: 23, alignment: .left)
+        _ = row.fit(width: 200)
+        row.setCurrent(true, distance: 0, browsing: false, animated: false)
+        row.setFill(LyricFill(progress: 0.2, duration: 4, isPlaying: false))
+        let sweeps = try XCTUnwrap(row.subviews.compactMap { $0.layer?.mask?.sublayers }.first)
+        try XCTSkipIf(PlayerTheme.reduceMotion)
+        XCTAssertGreaterThan(sweeps.count, 1)
+        XCTAssertEqual(sweeps.map(\.position.y), sweeps.map(\.position.y).sorted())
+        XCTAssertEqual(sweeps[0].position.y, 0, accuracy: 1)
+    }
+
+    @MainActor
+    func testTheVoiceFontNeverMixesWithAnother() {
+        let voice = PlayerTheme.voiceFont(size: 23, for: "Déjà vu, señor – it’s 1984!")
+        XCTAssertEqual(voice.familyName, "Funnel Display")
+        XCTAssertNotEqual(PlayerTheme.voiceFont(size: 23, for: "都会 city").familyName, voice.familyName)
+        XCTAssertNotEqual(PlayerTheme.voiceFont(size: 23, for: "Привет").familyName, voice.familyName)
+    }
+
+    @MainActor
+    func testTheBirdTakesTheFloorOnlyDuringBreaks() {
+        let row = LyricRowView(line: LyricLine(timeMs: 0, text: ""), textSize: 23, alignment: .left)
+        _ = row.fit(width: 300)
+        let bird = row.subviews.compactMap { $0 as? LyrebirdView }.first
+        XCTAssertEqual(bird?.isHidden, true)
+        row.setCurrent(true, distance: 0, browsing: false, animated: false)
+        row.setFill(LyricFill(progress: 0, duration: 4, isPlaying: true))
+        XCTAssertEqual(bird?.isHidden, false)
+        XCTAssertEqual(bird?.mood, .singing)
+        row.setFill(LyricFill(progress: 0.5, duration: 4, isPlaying: false))
+        XCTAssertEqual(bird?.mood, .idle)
+        row.setCurrent(false, distance: 1, browsing: false, animated: false)
+        XCTAssertEqual(bird?.isHidden, true)
+        let words = LyricRowView(line: LyricLine(timeMs: 0, text: "La la la"), textSize: 23, alignment: .left)
+        XCTAssertFalse(words.subviews.contains { $0 is LyrebirdView })
+        let note = LyricRowView(line: LyricLine(timeMs: 0, text: "♪"), textSize: 23, alignment: .left)
+        XCTAssertTrue(note.subviews.contains { $0 is LyrebirdView })
+    }
+
     func testLinesAppearBeforeTheyAreSung() {
         let lines = [(10_000, "Intro is over"), (14_000, "Next line"), (15_000, "Quick one"),
                      (18_000, ""), (30_000, "After the break")]

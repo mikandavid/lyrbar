@@ -4,6 +4,8 @@ import AppKit
 /// own developer app, so this has to be as short and hard to get wrong as possible.
 final class SetupGuideView: NSStackView, NSTextFieldDelegate {
     var onConnect: ((String) -> Void)?
+    /// What the bird below the guide thinks of the text in the field.
+    var onMood: ((LyrebirdView.Mood) -> Void)?
 
     private let field = NSTextField()
     private let problem = NSTextField(wrappingLabelWithString: "")
@@ -27,7 +29,7 @@ final class SetupGuideView: NSStackView, NSTextFieldDelegate {
         spacing = 18
 
         let title = NSTextField(labelWithString: "Set up Lyrbar")
-        title.font = .systemFont(ofSize: 22, weight: .bold)
+        title.font = PlayerTheme.voiceFont(size: 26)
         title.textColor = PlayerTheme.ink
         let intro = text("Spotify asks everyone to use their own free developer app. You do this once, in about two minutes. Spotify Premium is required.")
         let header = NSStackView(views: [title, intro])
@@ -39,7 +41,6 @@ final class SetupGuideView: NSStackView, NSTextFieldDelegate {
         dashboard.bezelStyle = .rounded
         copyButton.target = self
         copyButton.action = #selector(copyRedirect)
-        copyButton.bezelStyle = .rounded
         copyButton.setAccessibilityLabel("Copy redirect URI")
         let uri = NSTextField(labelWithString: redirectURI)
         uri.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
@@ -63,8 +64,6 @@ final class SetupGuideView: NSStackView, NSTextFieldDelegate {
 
         connect.target = self
         connect.action = #selector(connectTapped)
-        connect.bezelStyle = .rounded
-        connect.controlSize = .large
         connect.keyEquivalent = "\r"
         connect.isEnabled = false
 
@@ -117,6 +116,7 @@ final class SetupGuideView: NSStackView, NSTextFieldDelegate {
         let wrong = value.count >= 32 && !connect.isEnabled
         problem.stringValue = wrong ? "A Client ID has 32 letters and digits. Do not use the Client secret or a link." : ""
         problem.isHidden = !wrong
+        onMood?(connect.isEnabled ? .singing : wrong ? .puzzled : .idle)
     }
 
     @objc private func openDashboard() { NSWorkspace.shared.open(AppInfo.spotifyDashboard) }

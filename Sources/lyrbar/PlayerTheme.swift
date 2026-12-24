@@ -21,6 +21,27 @@ enum PlayerTheme {
     static let hairline = dynamic(light: NSColor(white: 0, alpha: 0.16),
                                   dark: NSColor(white: 1, alpha: 0.16))
 
+    /// The typeface of everything that sings: lyrics, song titles, headlines.
+    /// Controls and small print stay in the system font. Text in a script the
+    /// typeface lacks is set in the system font as a whole, never mixed.
+    static func voiceFont(size: CGFloat, weight: CGFloat = 700, for text: String = "") -> NSFont {
+        let system = NSFont.systemFont(ofSize: size, weight: .bold)
+        guard let voice, text.unicodeScalars.allSatisfy({
+            !$0.properties.isAlphabetic || voice.characters.contains($0)
+        }) else { return system }
+        let weightAxis = 0x77676874     // "wght"
+        let descriptor = CTFontDescriptorCreateCopyWithAttributes(
+            voice.descriptor, [kCTFontVariationAttribute: [weightAxis: weight]] as CFDictionary)
+        return CTFontCreateWithFontDescriptor(descriptor, size, nil) as NSFont
+    }
+
+    private static let voice: (descriptor: CTFontDescriptor, characters: CharacterSet)? = {
+        guard let data = Data(base64Encoded: funnelDisplayFont, options: .ignoreUnknownCharacters),
+              let descriptor = CTFontManagerCreateFontDescriptorFromData(data as CFData) else { return nil }
+        let font = CTFontCreateWithFontDescriptor(descriptor, 12, nil)
+        return (descriptor, CTFontCopyCharacterSet(font) as CharacterSet)
+    }()
+
     static func dynamic(light: NSColor, dark: NSColor) -> NSColor {
         NSColor(name: nil) { $0.isDark ? dark : light }
     }

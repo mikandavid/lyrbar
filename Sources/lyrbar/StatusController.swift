@@ -692,6 +692,16 @@ final class StatusController: NSObject, LyricsEngineDelegate {
     }
 
     /// Without a song the item shrinks to a symbol for the current situation.
+    private static func birdGlyph(asleep: Bool) -> NSImage {
+        let image = NSImage(size: NSSize(width: 20, height: 14), flipped: false) { rect in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            LyrebirdArt.drawGlyph(in: context, size: rect.size, asleep: asleep)
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+
     private func showGlyph(in button: NSStatusBarButton) {
         statusLine.removeFromSuperview()
         resizeGrip.removeFromSuperview()
@@ -700,14 +710,15 @@ final class StatusController: NSObject, LyricsEngineDelegate {
         switch engine.state {
         case .connecting: symbol = "arrow.triangle.2.circlepath"
         case .stale, .failed: symbol = "exclamationmark.triangle"
-        case .suspended: symbol = "moon.zzz"
+        case .suspended: symbol = ""
         case .stopped where currentAccountState.isStorageFailure: symbol = "exclamationmark.triangle"
         case .stopped where currentAccountState == .needsClientID: symbol = "gearshape"
-        default: symbol = "music.note"
+        default: symbol = ""
         }
         button.title = ""
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+        button.image = symbol.isEmpty ? Self.birdGlyph(asleep: engine.isSuspended)
+            : NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
         button.imagePosition = .imageOnly
         fitter.stop()
         if statusItem.length != NSStatusItem.squareLength { statusItem.length = NSStatusItem.squareLength }

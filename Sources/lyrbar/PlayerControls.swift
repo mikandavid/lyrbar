@@ -69,6 +69,36 @@ final class IconButton: NSButton {
         layer.add(bounce, forKey: "pop")
     }
 
+    /// Small bars that shoot out when a song is liked.
+    func burst() {
+        guard !PlayerTheme.reduceMotion, let layer else { return }
+        let count = 8
+        for index in 0..<count {
+            let bar = CALayer()
+            bar.bounds = CGRect(x: 0, y: 0, width: 8, height: 3)
+            bar.cornerRadius = 1.5
+            bar.backgroundColor = resolved(tint)
+            bar.opacity = 0
+            let angle = 2 * CGFloat.pi * CGFloat(index) / CGFloat(count)
+            func point(_ distance: CGFloat) -> CGPoint {
+                CGPoint(x: bounds.midX + cos(angle) * distance, y: bounds.midY + sin(angle) * distance)
+            }
+            bar.transform = CATransform3DMakeRotation(angle, 0, 0, 1)
+            layer.addSublayer(bar)
+            let move = CABasicAnimation(keyPath: "position")
+            move.fromValue = NSValue(point: point(9))
+            move.toValue = NSValue(point: point(index % 2 == 0 ? 23 : 18))
+            let fade = CAKeyframeAnimation(keyPath: "opacity")
+            fade.values = [1, 1, 0]
+            let group = CAAnimationGroup()
+            group.animations = [move, fade]
+            group.duration = 0.5
+            group.timingFunction = PlayerTheme.easeOut
+            bar.add(group, forKey: "burst")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { bar.removeFromSuperlayer() }
+        }
+    }
+
     private func centeredScale(_ scale: CGFloat) -> CATransform3D {
         let x = bounds.midX, y = bounds.midY
         return CATransform3DTranslate(
@@ -309,14 +339,10 @@ final class AmbientBackgroundView: FlippedView {
         super.layout()
         withoutLayerAnimations {
             let height: CGFloat = 430
-            // The mask fades towards the bottom, whichever way this layer's
-            // y axis runs.
-            let flipped = layer?.contentsAreFlipped() ?? false
-            glow.frame = CGRect(x: -40, y: flipped ? 0 : bounds.height - height,
-                                width: bounds.width + 80, height: height)
+            glow.frame = CGRect(x: -40, y: 0, width: bounds.width + 80, height: height)
             glowMask.frame = glow.bounds
-            glowMask.startPoint = CGPoint(x: 0.5, y: flipped ? 0 : 1)
-            glowMask.endPoint = CGPoint(x: 0.5, y: flipped ? 1 : 0)
+            glowMask.startPoint = CGPoint(x: 0.5, y: 0)
+            glowMask.endPoint = CGPoint(x: 0.5, y: 1)
         }
     }
 

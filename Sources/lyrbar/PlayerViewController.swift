@@ -69,6 +69,8 @@ final class PlayerViewController: NSViewController {
     private let stateStack = NSStackView()
     private lazy var setupGuide = SetupGuideView(redirectURI: Settings.shared.redirectURI)
     private let stateIcon = NSImageView()
+    private let stateBird = LyrebirdView(frame: NSRect(x: 0, y: 0, width: 130, height: 92))
+    private let setupBird = LyrebirdView(frame: NSRect(x: 288, y: 536, width: 84, height: 60))
     private let stateTitle = NSTextField(labelWithString: "")
     private let stateDetail = NSTextField(wrappingLabelWithString: "")
     private let primaryButton = NSButton(title: "", target: nil, action: nil)
@@ -100,8 +102,15 @@ final class PlayerViewController: NSViewController {
     private var primaryAction: (() -> Void)?
     private var secondaryAction: (() -> Void)?
 
-    private static let placeholder = NSImage(systemSymbolName: "music.note", accessibilityDescription: nil)?
-        .withSymbolConfiguration(.init(pointSize: 18, weight: .medium))
+    private static let placeholder: NSImage = {
+        let image = NSImage(size: NSSize(width: 27, height: 19), flipped: false) { rect in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            LyrebirdArt.drawGlyph(in: context, size: rect.size, asleep: false)
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }()
 
     init(engine: LyricsEngine) {
         self.engine = engine
@@ -144,7 +153,7 @@ final class PlayerViewController: NSViewController {
         root.addSubview(cover)
 
         titleLabel.frame = NSRect(x: 76, y: 19, width: 236, height: 20)
-        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        titleLabel.font = PlayerTheme.voiceFont(size: 16)
         titleLabel.textColor = PlayerTheme.ink
         artistLabel.frame = NSRect(x: 76, y: 39, width: 236, height: 18)
         artistLabel.font = .systemFont(ofSize: 13)
@@ -201,7 +210,7 @@ final class PlayerViewController: NSViewController {
     private func buildStateView(in root: NSView) {
         stateIcon.contentTintColor = PlayerTheme.secondaryInk
         stateIcon.setAccessibilityElement(false)
-        stateTitle.font = .systemFont(ofSize: 19, weight: .bold)
+        stateTitle.font = PlayerTheme.voiceFont(size: 23)
         stateTitle.textColor = PlayerTheme.ink
         stateDetail.font = .systemFont(ofSize: 13)
         stateDetail.textColor = PlayerTheme.secondaryInk
@@ -218,8 +227,10 @@ final class PlayerViewController: NSViewController {
         stateStack.orientation = .vertical
         stateStack.alignment = .centerX
         stateStack.spacing = 8
-        stateStack.setViews([stateIcon, stateTitle, stateDetail, primaryButton, secondaryButton], in: .center)
+        stateStack.setViews([stateIcon, stateBird, stateTitle, stateDetail, primaryButton, secondaryButton], in: .center)
         stateStack.setCustomSpacing(14, after: stateIcon)
+        stateStack.setCustomSpacing(22, after: stateBird)
+        stateBird.translatesAutoresizingMaskIntoConstraints = false
         stateStack.setCustomSpacing(18, after: stateDetail)
         stateStack.wantsLayer = true
         stateStack.isHidden = true
@@ -229,11 +240,20 @@ final class PlayerViewController: NSViewController {
             stateStack.centerXAnchor.constraint(equalTo: stage.centerXAnchor),
             stateStack.centerYAnchor.constraint(equalTo: stage.centerYAnchor, constant: -10),
             stateStack.widthAnchor.constraint(equalToConstant: 320),
+            stateBird.widthAnchor.constraint(equalToConstant: 130),
+            stateBird.heightAnchor.constraint(equalToConstant: 92),
             stateDetail.widthAnchor.constraint(equalToConstant: 300),
         ])
         setupGuide.isHidden = true
         setupGuide.onConnect = { [weak self] in self?.onConnect?($0) }
         root.addSubview(setupGuide)
+        setupBird.isHidden = true
+        setupGuide.onMood = { [weak self] mood in
+            guard let bird = self?.setupBird, bird.mood != mood else { return }
+            bird.setMood(mood)
+            if mood == .singing { bird.chirp() }
+        }
+        root.addSubview(setupBird)
         NSLayoutConstraint.activate([
             setupGuide.topAnchor.constraint(equalTo: root.topAnchor, constant: 88),
             setupGuide.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 28),
@@ -331,6 +351,7 @@ final class PlayerViewController: NSViewController {
 
     private func updateHeader(_ track: NowPlaying?, animated: Bool) {
         titleLabel.stringValue = track?.title ?? "Lyrbar"
+        titleLabel.font = PlayerTheme.voiceFont(size: 16, for: titleLabel.stringValue)
         titleLabel.toolTip = track?.title
         artistLabel.stringValue = track?.artist
             ?? (accountState == .ready ? "Spotify lyrics in the menu bar" : "Set up Spotify to begin")
@@ -383,8 +404,12 @@ final class PlayerViewController: NSViewController {
     private func updateColors() {
         let palette = background.palette
         progress.tint = accent
-        playButton.tint = PlayerTheme.dynamic(light: palette.surface(dark: false).nsColor,
-                                              dark: palette.surface(dark: true).nsColor)
+        let ground = PlayerTheme.dynamic(light: palette.surface(dark: false).nsColor,
+                                         dark: palette.surface(dark: true).nsColor)
+        lyrics.ground = ground
+        stateBird.ground = ground
+        setupBird.ground = ground
+        playButton.tint = ground
         cover.layer?.backgroundColor = view.resolved(PlayerTheme.fill)
         timingChip.layer?.backgroundColor = view.resolved(PlayerTheme.dynamic(
             light: NSColor(white: 1, alpha: 0.92), dark: NSColor(white: 0.2, alpha: 0.95)))
@@ -469,17 +494,17 @@ final class PlayerViewController: NSViewController {
             showLyrics(current, animated: animated)
         } else if engine.isLoadingLyrics {
             showLyrics(nil, animated: false)
-            showState(symbol: "text.magnifyingglass", title: "Finding lyrics",
-                      detail: "Searching for \(track.title)…")
+            showState(mood: .searching, title: "Finding the words",
+                      detail: "Looking up \(track.title)…")
         } else {
             showLyrics(nil, animated: false)
             let hasAlternatives = !engine.candidates.isEmpty
             let failed = engine.lyricsLookupFailed
-            showState(symbol: failed ? "wifi.exclamationmark" : "music.note",
-                      title: failed ? "Lyrics service unavailable" : "No lyrics found",
-                      detail: failed ? "Lyrbar keeps trying while this song plays."
-                        : hasAlternatives ? "Other matches are available for this song."
-                        : "Search again, or choose another source in Settings.",
+            showState(mood: .puzzled,
+                      title: failed ? "Can’t reach the lyrics" : "No words for this one",
+                      detail: failed ? "The lyrics service doesn’t answer. Lyrbar keeps trying while this song plays. Humming is fine."
+                        : hasAlternatives ? "None of the lyrics found fit well, but you can pick one yourself."
+                        : "Hum along, search again, or try another source in Settings.",
                       primary: hasAlternatives ? "Choose a Match…" : "Search Again",
                       primaryAction: { [weak self] in
                           hasAlternatives ? self?.showMatchPicker() : self?.onReloadLyrics?()
@@ -551,19 +576,19 @@ final class PlayerViewController: NSViewController {
         guard accountState == .ready else { return showAccountState() }
         switch engine.state {
         case .suspended:
-            showState(symbol: "moon.zzz", title: "Paused for now",
-                      detail: "Nothing played for ten minutes. Lyrbar checks every two minutes and picks up again when music starts.",
-                      primary: "Resume Now", primaryAction: { [weak self] in self?.onResume?() },
+            showState(mood: .sleeping, title: "Taking a nap",
+                      detail: "Nothing has played for ten minutes. Lyrbar peeks every two minutes and wakes up when the music does.",
+                      primary: "Wake Up", primaryAction: { [weak self] in self?.onResume?() },
                       secondary: "Open Spotify", secondaryAction: { [weak self] in self?.onOpenSpotify?() })
         case .connecting:
-            showState(symbol: "arrow.triangle.2.circlepath", title: "Connecting to Spotify",
+            showState(mood: .searching, title: "Connecting to Spotify",
                       detail: "Looking for what is playing…",
                       primary: "Retry", primaryAction: { [weak self] in self?.onRetry?() })
         case .failed(let issue), .stale(_, let issue):
             showIssueState(issue)
         default:
-            showState(symbol: "music.note", title: "Nothing playing",
-                      detail: "Start a song in Spotify on any device and its lyrics appear here.",
+            showState(mood: .idle, title: "It’s quiet in here",
+                      detail: "Play something on Spotify and sing along. Any device works.",
                       primary: "Open Spotify", primaryAction: { [weak self] in self?.onOpenSpotify?() },
                       secondary: "Check Again", secondaryAction: { [weak self] in self?.onRetry?() })
         }
@@ -575,18 +600,19 @@ final class PlayerViewController: NSViewController {
         case .needsClientID:
             stateStack.isHidden = true
             setupGuide.isHidden = false
+            setupBird.isHidden = false
         case .needsLogin:
-            showState(symbol: "person.crop.circle.badge.plus", title: "Connect Spotify",
+            showState(mood: .idle, title: "Connect Spotify",
                       detail: "Lyrbar needs access to playback to show lyrics in time.",
                       primary: "Log In to Spotify…", primaryAction: { [weak self] in self?.onLogin?() },
                       secondary: "Account Settings…", secondaryAction: settings)
         case .needsReauthorization:
-            showState(symbol: "person.crop.circle.badge.exclamationmark", title: "Reconnect Spotify",
+            showState(mood: .puzzled, title: "Reconnect Spotify",
                       detail: "Your authorization is missing or no longer covers what Lyrbar needs.",
                       primary: "Reconnect Spotify…", primaryAction: { [weak self] in self?.onLogin?() },
                       secondary: "Account Settings…", secondaryAction: settings)
         case .authorizing:
-            showState(symbol: "safari", title: "Finish in your browser",
+            showState(mood: .searching, title: "Finish in your browser",
                       detail: "Approve access within three minutes.",
                       primary: "Cancel Login", primaryAction: { [weak self] in self?.onCancelLogin?() })
         case .storageFailure(let issue):
@@ -610,15 +636,19 @@ final class PlayerViewController: NSViewController {
                   secondaryAction: { [weak self] in self?.onShowSettings?(section) })
     }
 
-    private func showState(symbol: String, title: String, detail: String,
+    private func showState(symbol: String = "", mood: LyrebirdView.Mood? = nil, title: String, detail: String,
                            primary: String? = nil, primaryAction: (() -> Void)? = nil,
                            secondary: String? = nil, secondaryAction: (() -> Void)? = nil) {
         setupGuide.isHidden = true
+        setupBird.isHidden = true
         self.primaryAction = primaryAction
         self.secondaryAction = secondaryAction
         let changed = stateStack.isHidden || stateTitle.stringValue != title
         stateIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 30, weight: .medium))
+        stateIcon.isHidden = mood != nil
+        stateBird.isHidden = mood == nil
+        if let mood { stateBird.setMood(mood) }
         stateTitle.stringValue = title
         stateDetail.stringValue = detail
         for (button, label) in [(primaryButton, primary), (secondaryButton, secondary)] {
@@ -635,6 +665,7 @@ final class PlayerViewController: NSViewController {
     private func hideState() {
         stateStack.isHidden = true
         setupGuide.isHidden = true
+        setupBird.isHidden = true
     }
 
     // MARK: Notices
@@ -820,8 +851,13 @@ final class PlayerViewController: NSViewController {
         onRepeat?((engine?.nowPlaying?.repeatMode ?? .off).next)
     }
     @objc private func likeTapped() {
+        let liking = engine?.isLiked != true
         likeButton.pop()
-        onLike?(engine?.isLiked != true)
+        if liking {
+            likeButton.tint = accent
+            likeButton.burst()
+        }
+        onLike?(liking)
     }
     @objc private func queueTapped() {
         if openSheet != .queue { engine?.refreshQueue() }

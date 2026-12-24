@@ -12,7 +12,7 @@ final class LyricTextView: NSView {
         paragraph.alignment = alignment
         paragraph.lineBreakMode = .byWordWrapping
         storage = NSTextStorage(string: text, attributes: [
-            .font: NSFont.systemFont(ofSize: size, weight: .bold),
+            .font: PlayerTheme.voiceFont(size: size, for: text),
             .foregroundColor: PlayerTheme.ink,
             .paragraphStyle: paragraph,
             .kern: -size * 0.012,
@@ -85,15 +85,22 @@ final class LyricRowView: NSButton {
     private let fillView: LyricTextView
     private let fillMask = CALayer()
     private let isRightToLeft: Bool
+    /// Sings along in place of the note while a break in the lyrics lasts.
+    private let bird: LyrebirdView?
+    private let textAlignment: NSTextAlignment
     private var restingOpacity: CGFloat = 0.4
     private var hovering = false
     private(set) var isCurrent = false
 
     init(line: LyricLine, textSize: CGFloat, alignment: NSTextAlignment) {
         timeMs = line.timeMs
-        lyricText = line.text.isEmpty ? "♪" : line.text
+        // Some providers mark a break with an empty line, others with a note.
+        let isBreak = !line.text.unicodeScalars.contains { $0.properties.isAlphabetic || $0.properties.numericType != nil }
+        lyricText = isBreak ? "♪" : line.text
         textView = LyricTextView(text: lyricText, size: textSize, alignment: alignment)
         fillView = LyricTextView(text: lyricText, size: textSize, alignment: alignment)
+        textAlignment = alignment
+        bird = isBreak ? LyrebirdView(frame: .zero) : nil
         isRightToLeft = lyricText.unicodeScalars.first(where: { $0.properties.isAlphabetic })
             .map { (0x0590...0x08FF).contains($0.value) } ?? false
         super.init(frame: .zero)
@@ -109,7 +116,13 @@ final class LyricRowView: NSButton {
         addSubview(fillView)
         fillView.layer?.mask = fillMask
         fillView.isHidden = true
-        setAccessibilityLabel(lyricText)
+        if let bird {
+            bird.isInteractive = false
+            bird.facesRight = alignment != .right
+            bird.isHidden = true
+            addSubview(bird)
+        }
+        setAccessibilityLabel(isBreak ? "Instrumental break" : lyricText)
         setAccessibilityHelp("Seek playback to \(playbackTimeDescription(timeMs)).")
         setAccessibilityIdentifier("lyric-line-\(timeMs)")
         updateAccessibilityValue()
@@ -127,6 +140,12 @@ final class LyricRowView: NSButton {
         fillView.frame = frame
         textView.needsDisplay = true
         fillView.needsDisplay = true
+        if let bird {
+            let size = LyrebirdArt.bounds.size
+            let birdWidth = height * size.width / size.height
+            let x = textAlignment == .right ? width - birdWidth : textAlignment == .center ? (width - birdWidth) / 2 : 0
+            bird.frame = NSRect(x: x, y: Self.verticalInset, width: birdWidth, height: height)
+        }
         return height + Self.verticalInset * 2
     }
 
@@ -144,6 +163,10 @@ final class LyricRowView: NSButton {
         }
         if becameCurrent {
             setAccessibilitySelected(current)
+            if let bird {
+                bird.isHidden = !current
+                if current, animated { PlayerTheme.enter(bird, offset: CGSize(width: 0, height: 10)) }
+            }
             updateAccessibilityValue()
             if !current {
                 fillView.isHidden = true
@@ -155,7 +178,8 @@ final class LyricRowView: NSButton {
 
     private func updateOpacity(duration: TimeInterval) {
         // While the fill runs, the text underneath is the part not yet sung.
-        let opacity: CGFloat = isCurrent ? (fillView.isHidden ? 1 : 0.6)
+        let opacity: CGFloat = isCurrent && bird != nil ? 0
+            : isCurrent ? (fillView.isHidden ? 1 : 0.6)
             : (hovering ? 0.85 : restingOpacity)
         guard textView.alphaValue != opacity else { return }
         NSAnimationContext.runAnimationGroup { context in
@@ -165,7 +189,14 @@ final class LyricRowView: NSButton {
         }
     }
 
+    /// Color of the surface, which shows through the bird's eye.
+    var ground: NSColor = .windowBackgroundColor { didSet { bird?.ground = ground } }
+
     func setFill(_ fill: LyricFill?) {
+        if let bird {
+            bird.setMood(fill?.isPlaying == true ? .singing : .idle)
+            return
+        }
         guard isCurrent, let fill, !PlayerTheme.reduceMotion else {
             fillView.isHidden = true
             fillMask.sublayers = nil
@@ -177,9 +208,8 @@ final class LyricRowView: NSButton {
 
         let boxes = textView.lineBoxes()
         let total = boxes.reduce(0) { $0 + $1.width }
-        guard total > 0, let fillLayer = fillView.layer else { return }
+        guard total > 0 else { return }
         let feather: CGFloat = 26
-        let flipped = fillLayer.contentsAreFlipped()
         withoutLayerAnimations {
             fillMask.frame = fillView.bounds
             fillMask.sublayers = nil
@@ -193,7 +223,6 @@ final class LyricRowView: NSButton {
                 sweep.startPoint = CGPoint(x: isRightToLeft ? 1 : 0, y: 0.5)
                 sweep.endPoint = CGPoint(x: isRightToLeft ? 0 : 1, y: 0.5)
                 sweep.anchorPoint = .zero
-                let y = flipped ? box.minY : fillView.bounds.height - box.maxY
                 sweep.bounds = CGRect(x: 0, y: 0, width: box.width + feather, height: box.height)
                 let finished = isRightToLeft ? box.minX - feather : box.minX
                 let distance = (box.width + feather) * (isRightToLeft ? 1 : -1)
@@ -201,7 +230,7 @@ final class LyricRowView: NSButton {
                     finished + distance * CGFloat(1 - max(0, min(1, local)))
                 }
                 let local = (fill.progress - start) / (end - start)
-                sweep.position = CGPoint(x: x(fill.isPlaying ? 1 : local), y: y)
+                sweep.position = CGPoint(x: x(fill.isPlaying ? 1 : local), y: box.minY)
                 fillMask.addSublayer(sweep)
                 if fill.isPlaying, local < 1 {
                     let run = CABasicAnimation(keyPath: "position.x")
@@ -295,6 +324,7 @@ final class LyricsListView: FlippedView {
     private let edgeFade = CAGradientLayer()
     private var plainLabel: NSTextField?
     private var resumeTimer: Timer?
+    var ground: NSColor = .windowBackgroundColor { didSet { rows.forEach { $0.ground = ground } } }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -327,7 +357,7 @@ final class LyricsListView: FlippedView {
         scrollView.frame = bounds
         withoutLayerAnimations {
             edgeFade.frame = bounds
-            edgeFade.locations = topIsFirst ? [0, 0.14, 0.8, 1] : [0, 0.2, 0.86, 1]
+            edgeFade.locations = [0, 0.14, 0.8, 1]
         }
         updateEdgeFade(animated: false)
         layoutRows()
@@ -335,7 +365,6 @@ final class LyricsListView: FlippedView {
 
     @objc private func didScroll() { updateEdgeFade(animated: window?.isVisible == true) }
 
-    private var topIsFirst: Bool { layer?.contentsAreFlipped() ?? false }
     private var fadesTop: Bool?
 
     /// Text only fades at the top once there is something above it.
@@ -344,8 +373,7 @@ final class LyricsListView: FlippedView {
         guard fades != fadesTop else { return }
         fadesTop = fades
         let top: NSColor = fades ? .clear : .black
-        let colors = (topIsFirst ? [top, .black, .black, .clear] : [.clear, .black, .black, top])
-            .map(\.cgColor)
+        let colors = [top, .black, .black, .clear].map(\.cgColor)
         if animated, !PlayerTheme.reduceMotion {
             let fade = CABasicAnimation(keyPath: "colors")
             fade.fromValue = edgeFade.presentation()?.colors ?? edgeFade.colors
@@ -377,6 +405,7 @@ final class LyricsListView: FlippedView {
                 self?.resumeFollowing()
                 self?.onSeek?(time)
             }
+            row.ground = ground
             document.addSubview(row)
             return row
         }
@@ -388,7 +417,7 @@ final class LyricsListView: FlippedView {
     func showPlain(_ text: String, textSize: CGFloat, alignment: NSTextAlignment) {
         clear()
         let label = NSTextField(wrappingLabelWithString: text)
-        label.font = .systemFont(ofSize: max(14, textSize * 0.72), weight: .medium)
+        label.font = PlayerTheme.voiceFont(size: max(14, textSize * 0.72), weight: 500, for: text)
         label.textColor = PlayerTheme.ink
         label.alignment = alignment
         label.isSelectable = true
@@ -469,8 +498,7 @@ final class LyricsListView: FlippedView {
         for (position, row) in rows.enumerated() where row.frame.intersects(reach) {
             guard let layer = row.layer else { continue }
             let glide = PlayerTheme.spring("transform.translation.y", stiffness: 130, damping: 21)
-            let down = layer.superlayer?.contentsAreFlipped() ?? true
-            glide.fromValue = down ? travel : -travel
+            glide.fromValue = travel
             glide.toValue = 0
             glide.isAdditive = true
             glide.fillMode = .backwards

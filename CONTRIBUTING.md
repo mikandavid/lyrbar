@@ -35,17 +35,20 @@ swift test
 
 - Add a test for logic you change. Timing, matching, and menu bar width are pure
   functions, so this is usually easy.
-- Check visual changes in light and dark mode, and with Reduce Motion.
+- Check visual changes in light and dark mode, and with Reduce Motion. The rules for
+  color, type, and shapes are in [docs/brand.md](docs/brand.md).
 - Lyrbar sends song data only to Spotify and the chosen lyrics provider. If a change
   affects what is sent or stored, update [PRIVACY.md](PRIVACY.md) too.
-- Please don't put real lyrics in tests, screenshots, or issues. They are copyrighted.
+- Please don't put real lyrics in tests or issues. They are copyrighted. In a
+  screenshot, a few lines are plenty.
 
 ## What Lyrbar wants to be
 
 1. **Glance first.** The line should be readable without opening anything.
 2. **Calm.** Nothing jumps, flickers, or asks for attention.
-3. **Native.** AppKit, no web views, no dependencies, small.
-4. **Private.** No analytics, no accounts, no server.
+3. **Fun.** It is for singing along. The bird may be silly; the controls may not.
+4. **Native.** AppKit, no web views, no dependencies, small.
+5. **Private.** No analytics, no accounts, no server.
 
 ## Releasing
 

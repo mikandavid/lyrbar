@@ -2,6 +2,23 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## 1.1.0 - 2026-12-24
+
+### New
+
+- **Meet the lyrebird.** It sings during instrumental breaks, naps when nothing
+  plays, helps with the setup, and sits in the menu bar when it is quiet. Click it.
+- **A new typeface** for lyrics, titles, and headlines: Funnel Display.
+- **A new icon:** a lyrebird made of three bars.
+
+### Better
+
+- Friendlier, clearer words when there are no lyrics or nothing is playing.
+
+### Fixed
+
+- Lyrics that wrap onto a second row could fill in from the bottom row first.
+
 ## 1.0.0 - 2026-12-24
 
 The first release as a downloadable app.

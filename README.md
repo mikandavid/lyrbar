@@ -4,22 +4,27 @@
 
 # Lyrbar
 
-**Synced Spotify lyrics in your Mac's menu bar.**
+**Sing along while you work.**<br>
+Synced Spotify lyrics in your Mac's menu bar.
 
 [![CI](https://github.com/mikandavid/lyrbar/actions/workflows/ci.yml/badge.svg)](https://github.com/mikandavid/lyrbar/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/mikandavid/lyrbar?color=a93a5b)](https://github.com/mikandavid/lyrbar/releases/latest)
-![macOS 13+](https://img.shields.io/badge/macOS-13%2B-4a2163)
-[![License: MIT](https://img.shields.io/badge/license-MIT-4a2163)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/mikandavid/lyrbar?color=5b5563)](https://github.com/mikandavid/lyrbar/releases/latest)
+![macOS 13+](https://img.shields.io/badge/macOS-13%2B-5b5563)
+[![License: MIT](https://img.shields.io/badge/license-MIT-5b5563)](LICENSE)
 
 [Install](#install) · [Set up](#set-up) · [Tips](#tips) · [FAQ](#faq) · [Privacy](PRIVACY.md)
 
-<img src="docs/images/demo.gif" width="440" alt="The current line in the menu bar, and below it the player with large lyrics that fill in as they are sung">
+<img src="docs/images/hero.jpg" alt="A code editor with Lyrbar open above it. The line being sung is also in the menu bar">
 
 </div>
 
 The line being sung sits in your menu bar. One click opens the full lyrics and the
 controls you need. Lyrbar is a small native app, follows whatever you play on any
 of your Spotify devices, and has no account, no ads, and no tracking.
+
+<div align="center">
+<img src="docs/images/demo.gif" width="400" alt="Lyrics that fill in as they are sung. During a break, a small bird sings instead">
+</div>
 
 ## Features
 
@@ -30,6 +35,8 @@ of your Spotify devices, and has no account, no ads, and no tracking.
 - **A real player.** Play, skip, seek, shuffle, repeat, volume, Liked Songs, the
   queue, and switching devices. Click any line to jump there.
 - **Colors from the album cover**, in light and dark.
+- **A lyrebird.** Lyrebirds can copy any song they hear. This one takes over during
+  instrumental breaks, naps when nothing plays, and likes to be clicked.
 - **Wrong lyrics? Fix them.** Compare other matches, exclude a bad one, or nudge
   the timing. Lyrbar remembers it for that song.
 - **Auto-sync (experimental).** Listens along on your Mac and corrects lyrics that
@@ -39,8 +46,7 @@ of your Spotify devices, and has no account, no ads, and no tracking.
 - **Accessible.** Works with VoiceOver, keyboard navigation, and Reduce Motion.
 
 <div align="center">
-<img src="docs/images/hero-light.jpg" width="49%" alt="The player in light mode">
-<img src="docs/images/queue-dark.jpg" width="49%" alt="The queue in dark mode">
+<img src="docs/images/tour.png" alt="Lyrics in light mode, the queue, and lyrics in dark mode">
 </div>
 
 ## Install
@@ -159,5 +165,11 @@ gets you from a clone to a running build in one command, and
 ## License
 
 [MIT](LICENSE). Lyrbar is an independent project and is not affiliated with or
-endorsed by Spotify. Lyrics belong to their respective owners. The songs in the
-pictures are made up.
+endorsed by Spotify or the artists shown. Lyrics and album covers belong to their
+respective owners.
+
+The typeface is [Funnel Display](https://github.com/Dicotype/Funnel), under the
+[SIL Open Font License](Support/Fonts/OFL.txt).
+
+<sub>Playing in the pictures: Tame Impala, Billie Eilish, and The Weeknd. Next up: ABBA,
+Tears For Fears, Sade, Kate Bush, and Gorillaz.</sub>
