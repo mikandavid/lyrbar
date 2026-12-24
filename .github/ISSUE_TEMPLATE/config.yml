@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Wrong or missing lyrics
+    url: https://lrclib.net
+    about: Lyrics come from LRCLIB, where anyone can add or correct them.

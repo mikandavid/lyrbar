@@ -1,0 +1,32 @@
+name: Something is wrong
+description: Lyrbar crashes, looks broken, or does the wrong thing
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: And what did you expect? A screenshot or recording helps a lot with menu bar problems.
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we see it too?
+      placeholder: |
+        1. Play …
+        2. Click …
+  - type: input
+    id: version
+    attributes:
+      label: Lyrbar version
+      description: Right-click the menu bar item → About Lyrbar
+    validations: { required: true }
+  - type: input
+    id: mac
+    attributes:
+      label: Mac and macOS version
+      placeholder: MacBook Air M3 with one external display, macOS 26.1
+    validations: { required: true }
+  - type: markdown
+    attributes:
+      value: Please don't paste your Spotify Client secret, tokens, or whole lyrics.

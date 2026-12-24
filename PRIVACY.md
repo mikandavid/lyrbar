@@ -3,9 +3,8 @@
 Lyrbar is designed to run locally on your Mac. It contains no analytics,
 advertising, Lyrbar account, telemetry SDK, or Lyrbar-operated server.
 
-This document describes the current source-based build. A future packaged app
-will require a separate review of its entitlements, signing configuration,
-update channel, and distribution disclosures.
+It never checks for updates or contacts anyone by itself apart from the services
+below. **Check for Updates** only opens the release page in your browser.
 
 ## Spotify authorization
 
@@ -33,10 +32,13 @@ During normal use, Lyrbar uses Spotify's Web API and URLs returned by it to:
 
 - read the current track, playback state, and playback position;
 - read the upcoming queue and available Spotify Connect devices;
-- download artwork from the album-art URL returned for the current track
+- download artwork from the album-art URLs returned for the current track and
+  the queue
   (normally a Spotify content-delivery host);
 - perform only playback actions you initiate, such as play, pause, previous,
-  next, seek, or device transfer.
+  next, seek, shuffle, repeat, volume, or device transfer;
+- check whether the current song is in your Liked Songs, and add or remove it
+  only when you use the heart button.
 
 When you explicitly build the local lyrics library, Lyrbar also requests your
 Spotify profile identifier, top tracks, Liked Songs, recently played tracks,
@@ -83,6 +85,25 @@ cookie store, or URL credential store for Spotify, provider, OAuth, and artwork
 requests. Response bodies and artwork are not deliberately persisted outside
 the lyrics library described below.
 
+## Sound, only with auto-sync
+
+Auto-sync is experimental and off until you turn it on in **Settings → Lyrics**.
+It needs macOS 26 and a separate macOS permission to record system audio.
+
+While a song with synced lyrics plays on this Mac, a helper process of Lyrbar
+then listens to Spotify, or to the browser if Spotify's app is not playing. In a
+browser this covers all of its sound, not only Spotify's tab. It stops within
+two seconds when that browser starts using the microphone, as in a call.
+
+Apple's on-device speech recognition turns the sound into words. Neither the
+sound nor the words leave this Mac or are written to disk. Lyrbar keeps the
+recognized words of the last 45 seconds in memory to compare them with the
+lyrics, and the timing corrections it found until it quits.
+
+The permission belongs to the `lyrbar` program, not to the terminal it was
+started from. You can withdraw it in System Settings → Privacy & Security →
+Screen & System Audio Recording.
+
 ## Data stored on your Mac
 
 ### macOS Keychain
@@ -112,7 +133,8 @@ removed manually.
   bounded import work, and source cursors (scoped by Spotify profile ID) used to
   continue large Spotify collections on later runs.
 
-SQLite may create `-wal` and `-shm` sidecar files beside the database. Positive
+If the database is damaged, Lyrbar renames it to `lyrics.sqlite3.damaged-…` and
+starts a new one. SQLite may create `-wal` and `-shm` sidecar files beside the database. Positive
 lyrics remain until a later lookup replaces them or you clear them; known misses
 become eligible for another provider lookup after six hours, though their rows
 may remain until replaced or cleared. Queue prefetches and completed
@@ -121,12 +143,13 @@ library-update batches use the same store.
 ### Preferences and launcher state
 
 The `com.lyrbar.app` defaults domain stores the Spotify Client ID, provider,
-global lyric offset, menu-bar width and scrolling choice, text size, alignment,
-follow preference, callback port, polling interval, and a non-sensitive
+global lyric offset, how early lines appear, the auto-sync setting, menu-bar
+width and scrolling choice, text size, alignment, follow preference, callback port, polling interval, and a non-sensitive
 authorization-version marker used to request reconnection when required Spotify
 permissions change.
 
-The source launcher uses `~/.config/lyrbar/lyrbar.pid` and
+If you choose **Open Lyrbar at login**, macOS keeps that login item. When run from
+source, the launcher uses `~/.config/lyrbar/lyrbar.pid` and
 `~/.config/lyrbar/lyrbar.log`. The PID file identifies a launcher-managed
 process; the log contains stdout/stderr from the most recent launcher start.
 Structured diagnostics use macOS Unified Logging, and macOS may independently
@@ -158,8 +181,7 @@ use Keychain Access to confirm the Lyrbar Spotify token item is absent. macOS
 crash reports and repository build products are managed separately. Do this
 only when you no longer need the cache or launcher history.
 
-Deleting the repository or a future `.app` does not automatically invoke these
-controls. Spotify can also retain authorization and API activity under its own
+Moving Lyrbar to the Trash does not remove this data. Spotify can also retain authorization and API activity under its own
 policies until you revoke access there.
 
 ## Network retry and caching behavior
@@ -178,6 +200,5 @@ Lyrics and music metadata may be subject to provider terms and third-party
 rights. Lyrbar's cache is for the local product experience; this document does
 not grant rights to redistribute provider content.
 
-Application packaging, code signing, notarization, Launch at Login, and any
-distribution or update mechanism are deferred. Their privacy and security
-implications must be reviewed before a packaged build is released.
+Release builds are not notarized by Apple. They are built from this repository by
+GitHub Actions, with a SHA-256 checksum beside each download.
