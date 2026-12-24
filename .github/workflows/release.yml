@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Check that tag and version agree
+        run: test "$GITHUB_REF_NAME" = "v$(cat VERSION)"
+      - name: Test
+        run: swift test
+      - name: Package
+        run: ./scripts/package.sh --dmg
+      - name: Write release notes
+        run: |
+          version="$(cat VERSION)"
+          awk -v v="$version" '$0 ~ "^## " { on = ($2 == v); next } on' CHANGELOG.md > notes.md
+          test -s notes.md
+          cat >> notes.md <<EOF
+
+          ---
+          **Install:** open \`Lyrbar-$version.dmg\` and drag Lyrbar to Applications. macOS refuses
+          to open it the first time; allow it in System Settings → Privacy & Security → Open Anyway.
+          Or use Homebrew. [Why, and how](https://github.com/mikandavid/lyrbar#install)
+          EOF
+      - name: Publish
+        run: gh release create "$GITHUB_REF_NAME" dist/*.dmg dist/*.sha256 --title "Lyrbar $(cat VERSION)" --notes-file notes.md --verify-tag
+      - name: Update the Homebrew formula
+        run: |
+          url="https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$GITHUB_REF_NAME.tar.gz"
+          sha="$(curl -fsSL --retry 5 "$url" | shasum -a 256 | cut -d ' ' -f 1)"
+          git fetch origin main
+          git checkout -B main origin/main
+          sed -i '' -e "s|^  url .*|  url \"$url\"|" -e "s|^  sha256 .*|  sha256 \"$sha\"|" Formula/lyrbar.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Update Homebrew formula to $(cat VERSION)" || exit 0
+          git push origin main
+
+  homebrew:
+    needs: release
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Install the way users do
+        run: |
+          brew tap "$GITHUB_REPOSITORY" "https://github.com/$GITHUB_REPOSITORY"
+          brew install mikandavid/lyrbar/lyrbar
+          brew test mikandavid/lyrbar/lyrbar
+          test "$(lyrbar version)" = "${GITHUB_REF_NAME#v}"

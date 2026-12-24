@@ -2,20 +2,39 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build-and-test:
-    runs-on: macos-15
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The older one has no macOS 26 SDK and builds without auto-sync.
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - name: Swift version
-        run: swift --version
+      - uses: actions/checkout@v5
+      - run: swift --version
       - name: Build
         run: swift build -c release -Xswiftc -warnings-as-errors
       - name: Test
         run: swift test
-      - name: Validate launcher
-        run: bash -n bin/lyrbar
-      - name: Check whitespace
-        run: git diff --check
+      - name: Check scripts
+        run: bash -n bin/lyrbar scripts/package.sh
+
+  package:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - run: ./scripts/package.sh --dmg
+      - run: dist/Lyrbar.app/Contents/MacOS/lyrbar version
