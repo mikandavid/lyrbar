@@ -104,10 +104,11 @@ enum LyricsService {
             primaryFailure = error
             try Task.checkCancellation()
         }
-        let secondary = try await secondaryReportingErrors(for: q, kind: kind)
+        // These results are saved for later. A fallback found during an outage
+        // must not replace what the preferred source would have offered.
+        if let primaryFailure { throw primaryFailure }
+        return try await secondaryReportingErrors(for: q, kind: kind)
             .filter { !$0.isRejected(by: excludingFingerprints) }
-        if secondary.isEmpty, let primaryFailure { throw primaryFailure }
-        return secondary
     }
 
     /// Produces a primary update as soon as it arrives and, when requested,
@@ -207,8 +208,7 @@ enum LyricsService {
                     let merged = merge(first, second, for: q,
                                        filterScriptMismatch: true)
                     continuation.yield(LyricsResolutionUpdate(
-                        stage: .final, candidates: merged,
-                        error: merged.isEmpty ? primaryError : nil))
+                        stage: .final, candidates: merged, error: primaryError))
                 } catch is CancellationError {
                     // A rendered primary result remains valid if enrichment is cancelled.
                 } catch let error as LyricsProviderError {
@@ -604,7 +604,7 @@ struct LRCLIBProvider: LyricsProvider {
     private func makeResult(_ row: Row, exact: Bool) -> LyricsResult? {
         let metadata = LyricsMatchMetadata(
             title: row.trackName, artist: row.artistName, album: row.albumName,
-            durationSec: row.duration.map(Int.init),
+            durationSec: seconds(row.duration),
             providerId: row.id.map(String.init), exactMatch: exact)
         if row.instrumental == true {
             return LyricsResult(lines: [], plain: "♪ (instrumental)", source: name,
@@ -612,7 +612,7 @@ struct LRCLIBProvider: LyricsProvider {
         }
         let lines = row.syncedLyrics.map(LRC.parse) ?? []
         guard !lines.isEmpty || row.plainLyrics?.isEmpty == false else { return nil }
-        let duration = row.duration.map(Int.init) ?? 0
+        let duration = seconds(row.duration) ?? 0
         let tag = exact ? "exact" : "\(duration / 60):\(String(format: "%02d", duration % 60))"
         let label = "LRCLIB · \(row.albumName ?? "?") · \(tag)\(lines.isEmpty ? " (plain)" : "")"
         return LyricsResult(lines: lines, plain: row.plainLyrics, source: name,
@@ -762,4 +762,9 @@ private func dedup(_ results: [LyricsResult]) -> [LyricsResult] {
         output.append(result)
     }
     return output
+}
+
+/// Lyrics databases are filled by their users, so numbers can be anything.
+private func seconds(_ duration: Double?) -> Int? {
+    duration.flatMap { $0 >= 0 && $0 < 86_400 ? Int($0) : nil }
 }

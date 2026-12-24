@@ -120,7 +120,7 @@ struct UserFacingIssue: Error, Equatable, Sendable {
             case .rateLimited(let delay):
                 return Self(category: .rateLimited,
                             title: "Spotify is busy",
-                            message: "Try again in about \(max(1, Int(delay.rounded(.up)))) seconds.",
+                            message: "Spotify asked Lyrbar to wait \(waitDescription(delay)).",
                             recoveryTitle: "Retry",
                             isRetryable: true)
             case .forbidden:

@@ -6,6 +6,7 @@ import Network
 final class LoopbackServer: @unchecked Sendable {
     enum ServerError: LocalizedError, Equatable {
         case listenerFailed(String)
+        case portInUse(UInt16)
         case authorizationDenied(String)
         case invalidCallback
         case stateMismatch
@@ -17,6 +18,8 @@ final class LoopbackServer: @unchecked Sendable {
             switch self {
             case .listenerFailed(let message):
                 return "Could not start the local Spotify login callback: \(message)"
+            case .portInUse(let port):
+                return "Another app is using port \(port), which Lyrbar needs for a moment to log in. Jupyter often does. Quit that app and try again."
             case .authorizationDenied(let reason):
                 return reason.isEmpty
                     ? "Spotify authorization was declined."
@@ -140,6 +143,8 @@ final class LoopbackServer: @unchecked Sendable {
                     let ready = self.onReady
                     self.onReady = nil
                     ready?()
+                case .failed(.posix(.EADDRINUSE)), .waiting(.posix(.EADDRINUSE)):
+                    self.finishLocked(.failure(ServerError.portInUse(port)))
                 case .failed(let error):
                     self.finishLocked(.failure(ServerError.listenerFailed(error.localizedDescription)))
                 case .cancelled where !self.finished:

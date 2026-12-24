@@ -1,7 +1,7 @@
 import AppKit
 
 @MainActor
-final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate {
+final class StatusController: NSObject, LyricsEngineDelegate {
     private enum PlaybackCommand {
         case previous
         case play
@@ -9,18 +9,14 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
         case next
     }
 
-    private final class WeakViewReference {
-        weak var value: NSView?
-
-        init(_ value: NSView) {
-            self.value = value
-        }
-    }
-
     private enum InteractiveAction {
         case playback(PlaybackCommand, trackID: String)
         case seek(milliseconds: Int, trackID: String)
-        case deviceList(anchor: WeakViewReference)
+        case shuffle(Bool)
+        case repeatMode(RepeatMode)
+        case volume(Int)
+        case like(Bool, trackID: String)
+        case deviceList
         case deviceTransfer(id: String)
     }
 
@@ -40,46 +36,25 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
     private lazy var client = SpotifyClient(auth: auth)
     private lazy var engine = LyricsEngine(client: client)
 
-    private let popover = NSPopover()
-    private lazy var popoverVC = LyricsPopoverController(engine: engine)
+    private lazy var player = PlayerViewController(engine: engine)
+    private lazy var panel = PlayerPanelPresenter(contentViewController: player)
     private lazy var preferencesController = PreferencesController()
 
-    private let statusClipView = PassthroughClipView()
-    private let statusLabel = NSTextField(labelWithString: "")
-    /// Off-screen twin of `statusLabel` used purely for width measurement, so
-    /// the fit/scroll decision uses the exact metric the cell renders with.
-    private let sizingLabel: NSTextField = {
-        let l = NSTextField(labelWithString: "")
-        l.maximumNumberOfLines = 1
-        return l
-    }()
+    private let statusLine = StatusLineView()
+    private let resizeGrip = StatusResizeGrip()
+    private lazy var fitter = StatusItemFitter(statusItem: statusItem)
+    private lazy var autoSync = AutoSync(engine: engine)
     private var statusText = "♪ lyrbar"
-    private var clickMonitor: Any?
-    private var widthRenderTimer: Timer?
-    private var scrollTimer: Timer?
-    private var scrollState: ScrollState?
+    private var statusItemObservers: [NSObjectProtocol] = []
     private var isImporting = false
     private var latestLibraryProgress: LibraryProgress?
-    private var resolvedAccountState: LyricsPopoverAccountState = .needsClientID
+    private var resolvedAccountState: PlayerAccountState = .needsClientID
     private var tokenStoreObserver: NSObjectProtocol?
     private var loginTask: Task<Void, Never>?
     private var accountGeneration: UInt64 = 0
     private var interactiveActionSequence: UInt64 = 0
     private var interactiveActionTasks: [UInt64: Task<Void, Never>] = [:]
     private var lastFailedInteractiveAction: FailedInteractiveAction?
-    private let scrollFrameInterval: TimeInterval = 1.0 / 20.0
-
-    private struct ScrollState {
-        var text: String
-        var font: NSFont
-        var visibleWidth: CGFloat
-        var textWidth: CGFloat
-        var overflowWidth: CGFloat
-        var startMs: Int
-        var endMs: Int
-        var delayMs: Int
-        var arriveEarlyMs: Int
-    }
 
     private final class MenuSectionHeaderView: NSView {
         init(_ title: String) {
@@ -96,10 +71,6 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
             ])
         }
         required init?(coder: NSCoder) { fatalError() }
-    }
-
-    private final class PassthroughClipView: NSView {
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 
     // MARK: Start
@@ -131,58 +102,88 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             button.setAccessibilityIdentifier("lyrbar-status-item")
         }
-        popover.behavior = .transient
-        popover.delegate = self
-        popover.contentViewController = popoverVC
-        popoverVC.onSeek = { [weak self] ms in
-            self?.performSeek(to: ms)
+        observeStatusItem()
+        panel.onVisibilityChange = { [weak self] shown in
+            // AppKit clears the highlight when the click ends, so set it after.
+            DispatchQueue.main.async { self?.statusItem.button?.highlight(shown) }
         }
-        popoverVC.onSelectMatch = { [weak self] index in
-            _ = self?.engine.selectCandidate(at: index)
+        resizeGrip.onResize = { [weak self] pointer, grab, finished in
+            self?.resizeItem(pointer: pointer, grabOffset: grab, finished: finished)
         }
-        popoverVC.onTrash = { [weak self] in
+        player.onSeek = { [weak self] ms in self?.performSeek(to: ms) }
+        player.onShuffle = { [weak self] in self?.executeInteractiveAction(.shuffle($0)) }
+        player.onRepeat = { [weak self] in self?.executeInteractiveAction(.repeatMode($0)) }
+        player.onVolume = { [weak self] in self?.executeInteractiveAction(.volume($0)) }
+        player.onLike = { [weak self] in self?.performLike($0) }
+        player.onRequestDevices = { [weak self] in self?.executeInteractiveAction(.deviceList) }
+        player.onSelectDevice = { [weak self] in
+            self?.executeInteractiveAction(.deviceTransfer(id: $0))
+        }
+        player.onNudgeTiming = { [weak self] delta in
+            guard let self else { return }
+            // A correction by ear continues from what is on screen and then stays.
+            self.engine.setOffset(self.engine.currentOffsetMs + self.engine.autoOffsetMs + delta)
+            self.autoSync.update()
+            self.player.updatePlayback()
+            self.refreshPreferences()
+        }
+        player.onQuit = { [weak self] in self?.menuQuit() }
+        player.onSelectMatch = { [weak self] trackID, fingerprint in
+            self?.engine.selectCandidate(fingerprint: fingerprint, trackID: trackID)
+        }
+        player.onTrash = { [weak self] in
             self?.engine.trashCurrent() ?? false
         }
-        popoverVC.onUndoWrongLyrics = { [weak self] trackID, fingerprint in
+        player.onUndoWrongLyrics = { [weak self] trackID, fingerprint in
             self?.engine.restoreRejected(trackID: trackID, fingerprint: fingerprint) ?? false
         }
-        popoverVC.onReloadLyrics = { [weak self] in self?.engine.reload() }
-        popoverVC.onResume = { [weak self] in self?.engine.resume() }
-        popoverVC.onPrevious = { [weak self] in
+        player.onReloadLyrics = { [weak self] in self?.engine.reload() }
+        player.onResume = { [weak self] in self?.engine.resume() }
+        player.onPrevious = { [weak self] in
             self?.performPlayback(.previous)
         }
-        popoverVC.onNext = { [weak self] in
+        player.onNext = { [weak self] in
             self?.performPlayback(.next)
         }
-        popoverVC.onPlayPause = { [weak self] in
+        player.onPlayPause = { [weak self] in
             guard let self else { return }
             let playing = self.engine.nowPlaying?.isPlaying ?? false
             self.performPlayback(playing ? .pause : .play)
         }
-        popoverVC.onShowDevices = { [weak self] anchor in self?.showDeviceMenu(from: anchor) }
-        popoverVC.onCopySongLink = { [weak self] in self?.copyCurrentSongLink() ?? false }
-        popoverVC.onShowSettings = { [weak self] section in
+        player.onCopySongLink = { [weak self] in self?.copyCurrentSongLink() ?? false }
+        player.onShowSettings = { [weak self] section in
             self?.showPreferences(section: section)
         }
-        popoverVC.onLogin = { [weak self] in self?.beginLogin() }
-        popoverVC.onCancelLogin = { [weak self] in self?.cancelLogin() }
-        popoverVC.onHelp = { [weak self] in self?.menuHelp() }
-        popoverVC.onOpenSpotify = { Self.openSpotify() }
-        popoverVC.onRetry = { [weak self] in self?.retryLastInteractiveActionOrPoll() }
-        popoverVC.onPreferredContentSizeChange = { [weak self] size in
-            guard self?.popover.isShown == true else { return }
-            self?.popover.contentSize = size
+        player.onLogin = { [weak self] in self?.beginLogin() }
+        player.onCancelLogin = { [weak self] in self?.cancelLogin() }
+        player.onConnect = { [weak self] id in
+            guard let self else { return }
+            self.saveClientID(id)
+            if self.currentAccountState == .needsLogin { self.beginLogin() }
         }
+        panel.staysOpen = { [weak self] in
+            switch self?.currentAccountState {
+            case .needsClientID, .needsLogin, .authorizing: return true
+            default: return false
+            }
+        }
+        player.onOpenSpotify = { Self.openSpotify() }
+        player.onRetry = { [weak self] in self?.retryLastInteractiveActionOrPoll() }
         configurePreferences()
         refreshAccountState()
+        if currentAccountState == .needsClientID {
+            // Nobody would notice a new symbol in the menu bar. Wait until macOS
+            // has placed it.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.menuSetUp() }
+        }
     }
 
     private func configurePreferences() {
         preferencesController.onAppearanceChanged = { [weak self] in
-            self?.popoverVC.applyAppearancePreferences()
-            self?.scheduleWidthRender()
+            self?.player.applyAppearancePreferences()
+            self?.refreshStatusLine()
         }
-        preferencesController.onWidthChanged = { [weak self] _ in self?.scheduleWidthRender() }
+        preferencesController.onWidthChanged = { [weak self] _ in self?.refreshStatusLine() }
         preferencesController.onProviderChanged = { [weak self] kind in
             guard !LibraryBuilder.shared.isRunning else {
                 self?.refreshPreferences()
@@ -196,6 +197,12 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
         }
         preferencesController.onSongOffsetChanged = { [weak self] value in
             self?.engine.setOffset(value)
+            self?.autoSync.update()
+        }
+        preferencesController.onAutoSyncChanged = { [weak self] in self?.autoSync.update() }
+        autoSync.onChange = { [weak self] in
+            guard let self else { return }
+            self.preferencesController.autoSyncStatus = self.autoSync.status.text
         }
         preferencesController.onBuildLibrary = { [weak self] in self?.menuBuildLibrary() }
         preferencesController.onPauseLibrary = { [weak self] in
@@ -219,7 +226,7 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
         }
         preferencesController.onRejectedMatchesChanged = { [weak self] in
             self?.engine.refreshFromStore()
-            self?.popoverVC.reload()
+            self?.player.reload()
         }
         preferencesController.onDeleteAllData = { [weak self] in
             self?.deleteAllLocalData() ?? false
@@ -266,21 +273,21 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
                 render("⚠︎ \(issue.title)")
             }
         }
-        if popover.isShown { popoverVC.reload() }
+        if panel.isShown { player.reload() }
         refreshPreferences()
     }
 
-    private var currentAccountState: LyricsPopoverAccountState {
+    private var currentAccountState: PlayerAccountState {
         resolvedAccountState
     }
 
-    private func setAccountState(_ state: LyricsPopoverAccountState) {
+    private func setAccountState(_ state: PlayerAccountState) {
         if state != resolvedAccountState { invalidateInteractiveActions() }
         if state != .ready, LibraryBuilder.shared.isRunning {
             cancelLibraryImport()
         }
         resolvedAccountState = state
-        popoverVC.accountState = state
+        player.accountState = state
     }
 
     private func refreshPreferences() {
@@ -292,7 +299,7 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
     }
 
     private func showPreferences(section: PreferencesSection? = nil) {
-        closePopover()
+        panel.close()
         preferencesController.show(section: section,
                                    accountState: currentAccountState,
                                    currentSongOffset: engine.nowPlaying == nil ? nil : engine.currentOffsetMs,
@@ -353,15 +360,24 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
         render(text)
     }
     func engineDidLoadLyrics() {
-        popoverVC.reload()
+        autoSync.update()
+        player.reload()
         refreshPreferences()
     }
-    func engineDidChangeCurrentLine(_ index: Int?) { popoverVC.highlight(index) }
-    func engineDidUpdateUpNext(_ upNext: UpNext?) { popoverVC.updateUpNext(upNext) }
+    func engineDidChangeCurrentLine(_ index: Int?) { player.highlight(index) }
+    func engineDidUpdateUpNext(_ upNext: UpNext?) { player.updatePlayback() }
+    func engineDidUpdatePlayback() {
+        autoSync.update()
+        player.updatePlayback()
+        refreshStatusLine()
+    }
     func engineDidUpdateState(_ state: LyricsEngineState) {
+        autoSync.update()
         if synchronizeAccountState(for: state) { return }
         if !state.isProblem { lastFailedInteractiveAction = nil }
-        if popover.isShown { popoverVC.reload() }
+        if panel.isShown { player.reload() }
+        // Shows or clears the warning beside the current line.
+        if !isImporting { refreshStatusLine() }
     }
 
     /// Authentication failures need to leave the playback-only `.ready` state,
@@ -378,7 +394,7 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
             return false
         }
 
-        let accountState: LyricsPopoverAccountState
+        let accountState: PlayerAccountState
         let status: String
         switch issue.category {
         case .authentication:
@@ -399,7 +415,7 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
         setAccountState(accountState)
         engine.stop()
         render(status)
-        if popover.isShown { popoverVC.reload() }
+        if panel.isShown { player.reload() }
         refreshPreferences()
         return true
     }
@@ -414,6 +430,36 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
         executeInteractiveAction(.seek(milliseconds: milliseconds, trackID: trackID))
     }
 
+    private func performLike(_ liked: Bool) {
+        guard let trackID = engine.nowPlaying?.trackId else { return }
+        guard Settings.shared.canModifyLibrary else {
+            panel.close()
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Reconnect Spotify to like songs"
+            alert.informativeText = "Saving to Liked Songs needs one more Spotify permission. Your current connection keeps working until you approve it."
+            alert.addButton(withTitle: "Reconnect…")
+            alert.addButton(withTitle: "Not Now")
+            if alert.runModal() == .alertFirstButtonReturn { beginLogin() }
+            return
+        }
+        executeInteractiveAction(.like(liked, trackID: trackID))
+    }
+
+    /// Shows the outcome of an action right away; polls confirm it later.
+    private func showExpectedResult(of action: InteractiveAction) {
+        switch action {
+        case .playback(.play, _): engine.expectPlaying(true)
+        case .playback(.pause, _): engine.expectPlaying(false)
+        case .seek(let milliseconds, _): engine.expectSeek(to: milliseconds)
+        case .shuffle(let enabled): engine.expectShuffle(enabled)
+        case .repeatMode(let mode): engine.expectRepeat(mode)
+        case .volume(let percent): engine.expectVolume(percent)
+        case .like(let liked, let trackID): engine.setLikedLocally(liked, trackId: trackID)
+        case .playback, .deviceList, .deviceTransfer: break
+        }
+    }
+
     /// Runs user-initiated Spotify actions with a UI/account generation token.
     /// Only the latest action may publish a result, and no action that started
     /// before logout, login, or a Client ID change can mutate the stopped UI.
@@ -423,6 +469,8 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
         let sequence = interactiveActionSequence
         let generation = accountGeneration
         lastFailedInteractiveAction = nil
+        engine.clearReportedProblem()
+        showExpectedResult(of: action)
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -437,33 +485,34 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
                     case .pause: try await self.client.pauseReportingErrors()
                     case .next: try await self.client.nextReportingErrors()
                     }
-                    guard self.canPublishInteractiveResult(sequence: sequence,
-                                                           generation: generation) else { return }
-                    self.lastFailedInteractiveAction = nil
-                    self.engine.nudge()
-
                 case .seek(let milliseconds, _):
                     try await self.client.seek(toMs: milliseconds)
-                    guard self.canPublishInteractiveResult(sequence: sequence,
-                                                           generation: generation) else { return }
-                    self.lastFailedInteractiveAction = nil
-                    self.engine.nudge()
-
-                case .deviceList(let anchor):
+                case .shuffle(let enabled):
+                    try await self.client.setShuffle(enabled)
+                case .repeatMode(let mode):
+                    try await self.client.setRepeat(mode)
+                case .volume(let percent):
+                    try await self.client.setVolume(percent)
+                case .like(let liked, let trackID):
+                    try await self.client.setLiked(liked, trackId: trackID)
+                case .deviceList:
                     let devices = try await self.client.devicesReportingErrors()
                     guard self.canPublishInteractiveResult(sequence: sequence,
-                                                           generation: generation),
-                          let view = self.visibleDeviceAnchor(anchor) else { return }
-                    self.lastFailedInteractiveAction = nil
-                    self.presentDeviceMenu(devices, from: view)
-
+                                                           generation: generation) else { return }
+                    self.player.showDevices(devices)
+                    return
                 case .deviceTransfer(let id):
                     try await self.client.transferPlaybackReportingErrors(to: id)
-                    try await Task.sleep(nanoseconds: 400_000_000)
+                }
+                guard self.canPublishInteractiveResult(sequence: sequence,
+                                                       generation: generation) else { return }
+                self.engine.settle()
+                if case .deviceTransfer = action {
+                    try await Task.sleep(nanoseconds: 700_000_000)
+                    let devices = try await self.client.devicesReportingErrors()
                     guard self.canPublishInteractiveResult(sequence: sequence,
                                                            generation: generation) else { return }
-                    self.lastFailedInteractiveAction = nil
-                    self.engine.nudge()
+                    self.player.showDevices(devices)
                 }
             } catch {
                 guard !Task.isCancelled,
@@ -476,12 +525,12 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
                                               issue: issue,
                                               accountGeneration: generation)
                     : nil
-                self.present(error)
-                if case .deviceList(let anchor) = action,
-                   let view = self.visibleDeviceAnchor(anchor),
-                   self.accountGeneration == generation {
-                    self.presentDeviceErrorMenu(issue, from: view)
+                if case .like(let liked, let trackID) = action {
+                    self.engine.setLikedLocally(!liked, trackId: trackID)
                 }
+                if case .deviceList = action { self.player.showDevices([]) }
+                self.present(error)
+                self.engine.discardExpectations()
             }
         }
         interactiveActionTasks[sequence] = task
@@ -544,9 +593,9 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
             }
         case .seek(_, let trackID):
             return engine.nowPlaying?.trackId == trackID
-        case .deviceList(let anchor):
-            return visibleDeviceAnchor(anchor) != nil
-        case .deviceTransfer:
+        case .like(_, let trackID):
+            return engine.nowPlaying?.trackId == trackID
+        case .shuffle, .repeatMode, .volume, .deviceList, .deviceTransfer:
             return true
         }
     }
@@ -560,19 +609,11 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
         for task in tasks { task.cancel() }
     }
 
-    private func visibleDeviceAnchor(_ anchor: WeakViewReference) -> NSView? {
-        guard popover.isShown,
-              let view = anchor.value,
-              let window = view.window,
-              window.isVisible else { return nil }
-        return view
-    }
-
     private func present(_ error: Error, asAlert: Bool = false) {
         guard !(error is CancellationError) else { return }
         let issue = UserFacingIssue.from(error)
         engine.report(error)
-        if popover.isShown { popoverVC.reload() }
+        if panel.isShown { player.reload() }
         guard asAlert else { return }
         showAlert(for: issue)
     }
@@ -586,270 +627,126 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
         alert.runModal()
     }
 
-    // MARK: Device picker
-
-    /// Fetch Spotify Connect devices and show a picker anchored to `anchor`.
-    private func showDeviceMenu(from anchor: NSView) {
-        executeInteractiveAction(.deviceList(anchor: WeakViewReference(anchor)))
-    }
-
-    private func presentDeviceMenu(_ devices: [SpotifyClient.Device], from anchor: NSView) {
-        let menu = NSMenu()
-        menu.minimumWidth = MenuLayout.width
-        if devices.isEmpty {
-            let mi = NSMenuItem(title: "No devices available", action: nil, keyEquivalent: "")
-            mi.isEnabled = false
-            menu.addItem(mi)
-            menu.addItem(.separator())
-            let hint = NSMenuItem(title: fixedMenuTitle("Open Spotify on a device to see it here"),
-                                  action: nil, keyEquivalent: "")
-            hint.isEnabled = false
-            menu.addItem(hint)
-        } else {
-            let header = NSMenuItem(title: "Play on…", action: nil, keyEquivalent: "")
-            header.isEnabled = false
-            menu.addItem(header)
-            for device in devices {
-                let item = NSMenuItem(title: fixedMenuTitle(device.name),
-                                      action: #selector(devicePicked(_:)),
-                                      keyEquivalent: "")
-                item.target = self
-                item.representedObject = device.id
-                item.state = device.isActive ? .on : .off
-                let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
-                item.image = NSImage(systemSymbolName: device.symbolName,
-                                     accessibilityDescription: nil)?
-                    .withSymbolConfiguration(config)
-                menu.addItem(item)
-            }
-        }
-        guard popover.isShown, anchor.window?.isVisible == true else { return }
-        menu.popUp(positioning: nil,
-                   at: NSPoint(x: 0, y: anchor.bounds.height + 4),
-                   in: anchor)
-    }
-
-    private func presentDeviceErrorMenu(_ issue: UserFacingIssue, from anchor: NSView) {
-        let menu = NSMenu()
-        menu.minimumWidth = MenuLayout.width
-        let item = NSMenuItem(title: fixedMenuTitle(issue.title), action: nil, keyEquivalent: "")
-        item.isEnabled = false
-        menu.addItem(item)
-        guard popover.isShown, anchor.window?.isVisible == true else { return }
-        menu.popUp(positioning: nil,
-                   at: NSPoint(x: 0, y: anchor.bounds.height + 4),
-                   in: anchor)
-    }
-
-    @objc private func devicePicked(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String else { return }
-        executeInteractiveAction(.deviceTransfer(id: id))
-    }
-
     // MARK: Rendering
 
     private func render(_ text: String) {
         statusText = text
+        updateStatusItem(animated: true)
+    }
+
+    /// Redraws the current line for a new width, play state or problem.
+    private func refreshStatusLine() { updateStatusItem(animated: false) }
+
+    private func updateStatusItem(animated: Bool) {
         guard let button = statusItem.button else { return }
-        let font = NSFont.systemFont(ofSize: 13)
-        button.font = font
-        button.imagePosition = .noImage
+        let issue = engine.nowPlaying == nil ? nil : currentEngineIssue
+        let text = (issue == nil ? "" : "⚠︎ ") + statusText
         button.setAccessibilityLabel("Lyrbar")
-        button.setAccessibilityValue(text)
+        button.setAccessibilityValue(statusText)
         button.setAccessibilityHelp("Open Lyrbar. Control-click for the menu.")
+        button.toolTip = issue.map { "\($0.title). \($0.message)" } ?? statusText
 
-        // Keep idle states compact, but make setup, connection, and error states
-        // visually distinct rather than making every condition look like idle.
-        if engine.nowPlaying == nil {
-            stopScrolling()
-            removeStatusLabel()
-            button.alignment = .center
-            switch engine.state {
-            case .connecting:
-                button.title = "↻"
-            case .stale, .failed:
-                button.title = "⚠︎"
-            case .suspended:
-                button.title = "⏸"
-            case .stopped where currentAccountState.isStorageFailure:
-                button.title = "⚠︎"
-            case .stopped where currentAccountState == .needsClientID:
-                button.title = "⚙︎"
-            default:
-                button.title = "♪"
-            }
-            button.toolTip = text
-            if statusItem.length != NSStatusItem.variableLength {
-                statusItem.length = NSStatusItem.variableLength
-            }
-            return
-        }
+        guard engine.nowPlaying != nil || isImporting else { return showGlyph(in: button) }
 
-        // Draw through our own clipped label so overflow never bleeds into
-        // neighbouring menu bar items.
-        button.alignment = .center
-        // Fixed width set by the slider; only mutate when it actually changes
-        // to avoid menu-bar layout thrash.
-        let width = Settings.shared.width
-        if statusItem.length != width { statusItem.length = width }
-        let visibleWidth = CGFloat(width - 14)
-        installStatusLabel(in: button, visibleWidth: visibleWidth, font: font)
-        let textWidth = measuredWidth(text, font: font)
-        if shouldScroll(text, visibleWidth: visibleWidth, font: font, measuredWidth: textWidth) {
-            startScrolling(text, visibleWidth: visibleWidth, font: font)
-        } else {
-            stopScrolling()
-            let fits = textWidth <= visibleWidth
-            setStatusLabel(text,
-                           visibleWidth: visibleWidth,
-                           labelWidth: visibleWidth,
-                           x: 0,
-                           font: font,
-                           alignment: fits ? .center : .left)
-        }
-        button.toolTip = text
-    }
-
-    private func installStatusLabel(in button: NSStatusBarButton, visibleWidth: CGFloat, font: NSFont) {
-        button.title = ""
         button.image = nil
-
-        if statusClipView.superview !== button {
-            statusClipView.removeFromSuperview()
-            statusClipView.wantsLayer = true
-            statusClipView.layer?.masksToBounds = true
-            button.addSubview(statusClipView)
-
-            statusLabel.isBordered = false
-            statusLabel.isEditable = false
-            statusLabel.isSelectable = false
-            statusLabel.drawsBackground = false
-            statusLabel.maximumNumberOfLines = 1
-            statusLabel.textColor = .labelColor
-            statusClipView.addSubview(statusLabel)
+        button.title = ""
+        fitter.show(preferred: CGFloat(Settings.shared.width))
+        if statusLine.superview !== button {
+            button.addSubview(statusLine)
+            button.addSubview(resizeGrip)
         }
-
-        let height = max(button.bounds.height, 22)
-        statusClipView.frame = NSRect(x: 7, y: 0, width: visibleWidth, height: height)
-        statusLabel.font = font
-    }
-
-    private func removeStatusLabel() {
-        statusClipView.removeFromSuperview()
-    }
-
-    private func setStatusLabel(_ text: String,
-                                visibleWidth: CGFloat,
-                                labelWidth: CGFloat,
-                                x: CGFloat,
-                                font: NSFont,
-                                alignment: NSTextAlignment) {
-        let height = max(statusClipView.bounds.height, 22)
-        statusLabel.font = font
-        statusLabel.stringValue = text
-        statusLabel.alignment = alignment
-        statusLabel.lineBreakMode = labelWidth <= visibleWidth ? .byTruncatingTail : .byClipping
-        statusLabel.cell?.lineBreakMode = statusLabel.lineBreakMode
-
-        let labelHeight = ceil(statusLabel.intrinsicContentSize.height)
-        statusLabel.frame = NSRect(
-            x: x,
-            y: floor((height - labelHeight) / 2),
-            width: max(visibleWidth, labelWidth),
-            height: labelHeight
-        )
-    }
-
-    private func shouldScroll(_ text: String, visibleWidth: CGFloat, font: NSFont, measuredWidth: CGFloat) -> Bool {
-        guard Settings.shared.scrollLongLines else { return false }
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return false }
-        guard
-            let idx = engine.currentLineIndex,
-            engine.lines.indices.contains(idx),
-            text == (engine.lines[idx].text.isEmpty ? "♪" : engine.lines[idx].text),
-            measuredWidth > visibleWidth
-        else { return false }
-        return engine.currentLineDisplayWindow() != nil
-    }
-
-    private func startScrolling(_ text: String, visibleWidth: CGFloat, font: NSFont) {
-        guard statusItem.button != nil, let window = engine.currentLineDisplayWindow() else { return }
-        let textWidth = measuredWidth(text, font: font)
-        let lineDurationMs = max(1, window.endMs - window.startMs)
-        let delayMs = min(750, max(200, Int(Double(lineDurationMs) * 0.18)))
-        let arriveEarlyMs = min(450, max(150, Int(Double(lineDurationMs) * 0.12)))
-        let trailingPad: CGFloat = 12
-
-        scrollState = ScrollState(
-            text: text,
-            font: font,
-            visibleWidth: visibleWidth,
-            textWidth: textWidth + trailingPad,
-            overflowWidth: textWidth - visibleWidth + trailingPad,
-            startMs: window.startMs,
-            endMs: window.endMs,
-            delayMs: delayMs,
-            arriveEarlyMs: arriveEarlyMs
-        )
-        setStatusLabel(text,
-                       visibleWidth: visibleWidth,
-                       labelWidth: textWidth + trailingPad,
-                       x: 0,
-                       font: font,
-                       alignment: .left)
-        scrollTimer?.invalidate()
-        scrollTimer = Timer.scheduledTimer(withTimeInterval: scrollFrameInterval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.renderScrollFrame() }
+        let height = button.bounds.height
+        let width = statusItem.length
+        statusLine.frame = NSRect(x: StatusResizeGrip.width, y: 0,
+                                  width: max(0, width - StatusResizeGrip.width * 2), height: height)
+        resizeGrip.frame = NSRect(x: 0, y: 0, width: StatusResizeGrip.width, height: height)
+        let paused = engine.nowPlaying?.isPlaying == false && !isImporting
+        if animated || text != statusLine.text {
+            statusLine.show(text, timing: lineTiming, dimmed: paused, animated: animated)
+            lastLineState = (paused, statusLine.bounds.width, engine.position(), uptime)
+        } else if lineNeedsLayout(paused: paused) {
+            statusLine.show(text, timing: lineTiming, dimmed: paused, animated: false)
+            lastLineState = (paused, statusLine.bounds.width, engine.position(), uptime)
         }
     }
 
-    private func stopScrolling() {
-        scrollTimer?.invalidate()
-        scrollTimer = nil
-        scrollState = nil
+    private var lastLineState: (paused: Bool, width: CGFloat, position: Int, at: TimeInterval)?
+    private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    /// Regular polls must not restart a pan that is already in the right place;
+    /// a seek within the line, a pause or a new width must.
+    private func lineNeedsLayout(paused: Bool) -> Bool {
+        guard let last = lastLineState else { return true }
+        let expected = last.position + (last.paused ? 0 : Int((uptime - last.at) * 1000))
+        return last.paused != paused || last.width != statusLine.bounds.width
+            || abs(expected - engine.position()) > 300
     }
 
-    private func renderScrollFrame() {
-        guard let state = scrollState else { return }
-        let pos = engine.position()
-        let scrollStartMs = state.startMs + state.delayMs
-        let scrollEndMs = max(scrollStartMs + 1, state.endMs - state.arriveEarlyMs)
-        let progress: Double
-        if pos <= scrollStartMs {
-            progress = 0
-        } else {
-            progress = min(1, Double(pos - scrollStartMs) / Double(scrollEndMs - scrollStartMs))
-        }
-        let offset = state.overflowWidth * CGFloat(progress)
-        var frame = statusLabel.frame
-        frame.origin.x = -offset
-        statusLabel.frame = frame
-        if progress >= 1 {
-            scrollTimer?.invalidate()
-            scrollTimer = nil
-        }
+    /// Pacing for the current synced line; nil when the text should stay put.
+    private var lineTiming: StatusLineTiming? {
+        guard !isImporting, Settings.shared.scrollLongLines, !PlayerTheme.reduceMotion,
+              let window = engine.currentLineDisplayWindow() else { return nil }
+        return StatusLineTiming(elapsed: Double(engine.position() - window.startMs) / 1000,
+                                duration: Double(window.endMs - window.startMs) / 1000,
+                                isPlaying: engine.nowPlaying?.isPlaying == true)
     }
 
-    private func scheduleWidthRender() {
-        widthRenderTimer?.invalidate()
-        widthRenderTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.widthRenderTimer = nil
-                self.render(self.statusText)
+    /// Without a song the item shrinks to a symbol for the current situation.
+    private func showGlyph(in button: NSStatusBarButton) {
+        statusLine.removeFromSuperview()
+        resizeGrip.removeFromSuperview()
+        lastLineState = nil
+        let symbol: String
+        switch engine.state {
+        case .connecting: symbol = "arrow.triangle.2.circlepath"
+        case .stale, .failed: symbol = "exclamationmark.triangle"
+        case .suspended: symbol = "moon.zzz"
+        case .stopped where currentAccountState.isStorageFailure: symbol = "exclamationmark.triangle"
+        case .stopped where currentAccountState == .needsClientID: symbol = "gearshape"
+        default: symbol = "music.note"
+        }
+        button.title = ""
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+        button.imagePosition = .imageOnly
+        fitter.stop()
+        if statusItem.length != NSStatusItem.squareLength { statusItem.length = NSStatusItem.squareLength }
+    }
+
+    // MARK: Item width
+
+    /// The button on screen; its window is wider by the system's padding.
+    private var itemFrame: NSRect? {
+        guard let button = statusItem.button, let window = button.window else { return nil }
+        return window.convertToScreen(button.convert(button.bounds, to: nil))
+    }
+
+    /// Neighbours come and go, and displays change. Either moves or hides the item.
+    private func observeStatusItem() {
+        fitter.onChange = { [weak self] in self?.refreshStatusLine() }
+        let center = NotificationCenter.default
+        let check: @Sendable (Notification) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated { self?.fitter.check() }
+        }
+        if let window = statusItem.button?.window {
+            for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification,
+                         NSWindow.didChangeOcclusionStateNotification] {
+                statusItemObservers.append(center.addObserver(
+                    forName: name, object: window, queue: .main, using: check))
             }
         }
+        statusItemObservers.append(center.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil,
+            queue: .main, using: check))
     }
 
-    /// Width the text needs to render *without* truncating, measured through an
-    /// NSTextField cell so it matches `statusLabel` exactly. `NSString.size` runs
-    /// a few points short of the cell's layout, which made lines that overflow by
-    /// only a char or two read as "fitting" — so they truncated with an ellipsis
-    /// instead of scrolling. Using the cell's own metric closes that gap.
-    private func measuredWidth(_ s: String, font: NSFont) -> CGFloat {
-        sizingLabel.font = font
-        sizingLabel.stringValue = s
-        return ceil(sizingLabel.intrinsicContentSize.width)
+    private func resizeItem(pointer: CGFloat, grabOffset: CGFloat, finished: Bool) {
+        guard let itemFrame else { return }
+        Settings.shared.width = Double(StatusResizeGrip.width(
+            pointer: pointer, itemMaxX: itemFrame.maxX, grabOffset: grabOffset, room: fitter.room))
+        fitter.isPaused = !finished
+        refreshStatusLine()
+        if finished { refreshPreferences() }
     }
 
     // MARK: Click handling
@@ -860,46 +757,21 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
         if isMenuClick {
             showMenu()
         } else {
-            togglePopover()
+            togglePlayer()
         }
     }
 
-    private func togglePopover() {
+    private func togglePlayer() {
         guard let button = statusItem.button else { return }
-        if popover.isShown {
-            closePopover()
+        if panel.isShown {
+            panel.close()
         } else {
-            _ = popoverVC.view
-            popoverVC.reload()
-            popover.contentSize = popoverVC.preferredContentSize
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .maxY)
-            popover.contentSize = popoverVC.preferredContentSize
-            popoverVC.highlight(engine.currentLineIndex)
-            NSApp.activate(ignoringOtherApps: true)
-            installClickMonitor()
+            _ = player.view
+            player.reload()
+            panel.show(below: button)
+            if engine.isSuspended { engine.nudge() }
         }
     }
-
-    private func closePopover() {
-        popover.performClose(nil)
-        removeClickMonitor()
-    }
-
-    private func installClickMonitor() {
-        removeClickMonitor()
-        // Clicks in *other* apps (incl. the desktop / another menu bar item)
-        // don't always reach a transient popover from an accessory app.
-        clickMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            self?.closePopover()
-        }
-    }
-
-    private func removeClickMonitor() {
-        if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
-    }
-
-    func popoverDidClose(_ notification: Notification) { removeClickMonitor() }
 
     private func showMenu() {
         statusItem.menu = buildMenu()
@@ -927,7 +799,7 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
             menu.addItem(header)
         }
 
-        menu.addItem(item(popover.isShown ? "Hide Lyrbar" : "Show Lyrbar",
+        menu.addItem(item(panel.isShown ? "Hide Lyrbar" : "Show Lyrbar",
                           #selector(menuShowLyrics), symbol: "text.alignleft"))
 
         if hasClient && loggedIn {
@@ -957,7 +829,7 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
                             keyEquivalent: ""
                         )
                         candidateItem.target = self
-                        candidateItem.representedObject = index
+                        candidateItem.representedObject = [engine.nowPlaying?.trackId ?? "", candidate.fingerprint]
                         candidateItem.state = index == engine.candidateIndex ? .on : .off
                         fixMenu.addItem(candidateItem)
                     }
@@ -976,22 +848,24 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
                 menu.addItem(item("Cancel Spotify Login", #selector(menuCancelLogin),
                                   symbol: "xmark.circle"))
             } else {
-                menu.addItem(item(hasClient ? "Set Spotify Client ID…" : "① Set Spotify Client ID…",
-                                  #selector(menuSetClientId),
-                                  symbol: "key"))
-                let loginTitle = currentAccountState == .needsReauthorization
-                    ? "Reconnect Spotify…" : "② Log in to Spotify…"
-                let login = item(loginTitle, #selector(menuLogin), symbol: "person.crop.circle")
-                login.isEnabled = hasClient && (currentAccountState == .needsLogin
-                    || currentAccountState == .needsReauthorization)
-                menu.addItem(login)
+                if !hasClient {
+                    menu.addItem(item("Set Up Spotify…", #selector(menuSetUp), symbol: "key"))
+                } else {
+                    menu.addItem(item("Change Spotify Client ID…", #selector(menuSetClientId),
+                                      symbol: "key"))
+                    let loginTitle = currentAccountState == .needsReauthorization
+                        ? "Reconnect Spotify…" : "Log In to Spotify…"
+                    let login = item(loginTitle, #selector(menuLogin), symbol: "person.crop.circle")
+                    login.isEnabled = currentAccountState == .needsLogin
+                        || currentAccountState == .needsReauthorization
+                    menu.addItem(login)
+                }
             }
-            menu.addItem(.separator())
-            menu.addItem(item("How to get a Client ID…", #selector(menuHelp), symbol: "questionmark.circle"))
         }
 
         menu.addItem(.separator())
         menu.addItem(item("Settings…", #selector(menuPreferences), symbol: "gearshape"))
+        menu.addItem(item("About Lyrbar", #selector(menuAbout), symbol: "info.circle"))
         menu.addItem(item("Quit Lyrbar", #selector(menuQuit), symbol: "power"))
         return menu
     }
@@ -1048,34 +922,24 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
         return best
     }
 
-    private func viewItem(_ view: NSView) -> NSMenuItem {
-        let mi = NSMenuItem()
-        mi.view = view
-        return mi
-    }
-
     // MARK: Menu actions
 
-    @objc private func menuShowLyrics() { togglePopover() }
+    @objc private func menuShowLyrics() { togglePlayer() }
     private func copyCurrentSongLink() -> Bool {
         guard let trackId = engine.nowPlaying?.trackId else { return false }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         return pasteboard.setString("https://open.spotify.com/track/\(trackId)", forType: .string)
     }
-    @objc private func menuNextMatch() { engine.cycleCandidate() }
     @objc private func menuSelectCandidate(_ sender: NSMenuItem) {
-        guard let index = sender.representedObject as? Int,
-              engine.candidates.indices.contains(index) else { return }
-        _ = engine.selectCandidate(at: index)
+        guard let match = sender.representedObject as? [String], match.count == 2 else { return }
+        engine.selectCandidate(fingerprint: match[1], trackID: match[0])
     }
     @objc private func menuTrash() {
-        _ = popoverVC.view
-        popoverVC.rejectCurrentMatchFromExternalAction()
+        _ = player.view
+        player.rejectCurrentMatch()
     }
     @objc private func menuReload() { engine.reload() }
-    @objc private func menuResetOffset() { engine.setOffset(0) }
-    @objc private func menuResetGlobalOffset() { engine.setGlobalOffset(0) }
     @objc private func menuResume() { engine.resume() }
     @objc private func menuPrevious() {
         performPlayback(.previous)
@@ -1089,11 +953,6 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
     }
     @objc private func menuCopySongLink() { _ = copyCurrentSongLink() }
     @objc private func menuPreferences() { showPreferences() }
-    @objc private func menuToggleLongLineScroll() {
-        Settings.shared.scrollLongLines.toggle()
-        scheduleWidthRender()
-    }
-
     @objc private func menuBuildLibrary() {
         guard !LibraryBuilder.shared.isRunning else { return }
         guard currentAccountState == .ready else {
@@ -1161,7 +1020,7 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
         isImporting = false
         latestLibraryProgress = nil
         preferencesController.updateLibraryProgress(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        engine.refreshPresentation()
         let alert = NSAlert()
         if r.cancelled {
             alert.messageText = "Library update cancelled"
@@ -1176,16 +1035,14 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
         if !r.sources.isEmpty { info += "\n\nFrom: \(r.sources)" }
         if let note = r.note { info += "\n\n⚠︎ \(note)" }
         alert.informativeText = info
-        alert.runModal()
-        engine.refreshPresentation()
-    }
-
-    @objc private func menuSetProvider(_ sender: NSMenuItem) {
-        guard !LibraryBuilder.shared.isRunning else { return }
-        guard let raw = sender.representedObject as? String,
-              let kind = LyricsProviderKind(rawValue: raw) else { return }
-        Settings.shared.provider = kind
-        engine.reload()
+        // Outside of this task: a modal alert inside it would hold up everything
+        // else on the main actor, and nobody may be there to dismiss it.
+        RunLoop.main.perform {
+            MainActor.assumeIsolated {
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
+        }
     }
 
     @objc private func menuSetClientId() {
@@ -1204,21 +1061,25 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
     }
 
     @objc private func menuLogin() { beginLogin() }
+    @objc private func menuSetUp() { if !panel.isShown { togglePlayer() } }
+    @objc private func menuAbout() { AppInfo.showAbout() }
     @objc private func menuCancelLogin() { cancelLogin() }
 
     func beginLogin() {
-        guard Settings.shared.clientId?.isEmpty == false else { menuSetClientId(); return }
+        guard Settings.shared.clientId?.isEmpty == false else { menuSetUp(); return }
         guard loginTask == nil else { return }
         setAccountState(.authorizing)
         engine.stop()
         render("♪ lyrbar — opening browser…")
-        popoverVC.reload()
+        player.reload()
         refreshPreferences()
         loginTask = Task {
             defer { loginTask = nil }
             do {
                 try await auth.login()
                 refreshAccountState()
+                // Shows that it worked, and what happens next.
+                if !panel.isShown { togglePlayer() }
             } catch {
                 if error is CancellationError
                     || (error as? LoopbackServer.ServerError) == .cancelled {
@@ -1271,7 +1132,7 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
         do { try LyricsStore.shared.clearAllReportingErrors() }
         catch { failures.append(error) }
         UserDefaults.standard.removePersistentDomain(forName: "com.lyrbar.app")
-        UserDefaults(suiteName: "com.lyrbar.app")?.removePersistentDomain(forName: "com.lyrbar.app")
+        UserDefaults.lyrbar.removePersistentDomain(forName: UserDefaults.lyrbarDomain)
         AppNetwork.clearLegacySharedState()
         let logURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/lyrbar/lyrbar.log")
@@ -1290,7 +1151,7 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
     }
 
     @objc private func menuHelp() {
-        NSWorkspace.shared.open(URL(string: "https://developer.spotify.com/dashboard")!)
+        NSWorkspace.shared.open(AppInfo.spotifyDashboard)
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Create a Spotify app"
@@ -1299,7 +1160,7 @@ final class StatusController: NSObject, LyricsEngineDelegate, NSPopoverDelegate 
         2. Set the Redirect URI to exactly:
            \(Settings.shared.redirectURI)
         3. Under APIs, tick “Web API”.
-        4. Copy the Client ID, then use “Set Spotify Client ID…”.
+        4. Copy the Client ID and paste it into Settings → Account.
         """
         alert.runModal()
     }

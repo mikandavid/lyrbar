@@ -8,6 +8,11 @@ enum PreferencesSection: Int, CaseIterable {
     case account
 }
 
+/// Makes a scrolling page start at its top instead of its bottom.
+private final class TopAlignedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 @MainActor
 final class PreferencesController: NSWindowController, NSWindowDelegate {
     var onAppearanceChanged: (() -> Void)?
@@ -15,6 +20,13 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
     var onProviderChanged: ((LyricsProviderKind) -> Void)?
     var onGlobalOffsetChanged: ((Int) -> Void)?
     var onSongOffsetChanged: ((Int) -> Void)?
+    var onAutoSyncChanged: (() -> Void)?
+    var autoSyncStatus = "" {
+        didSet {
+            autoSyncLabel.stringValue = autoSyncStatus
+            autoSyncLabel.isHidden = autoSyncStatus.isEmpty
+        }
+    }
     var onBuildLibrary: (() -> Void)?
     var onPauseLibrary: (() -> Void)?
     var onCancelLibrary: (() -> Void)?
@@ -43,7 +55,7 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
                                            target: nil,
                                            action: nil)
     private lazy var fontSlider = SliderItemView(title: "Lyric text size",
-                                                 range: 11...22,
+                                                 range: UISettings.lyricFontRange,
                                                  value: UISettings.shared.lyricFontSize,
                                                  width: 500,
                                                  format: { "\(Int($0)) points" })
@@ -52,7 +64,17 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
                                         target: nil,
                                         action: nil)
 
+    private let launchAtLogin = NSButton(checkboxWithTitle: "Open Lyrbar at login",
+                                         target: nil, action: nil)
     private let providerPopup = NSPopUpButton()
+    private let autoSync = NSButton(checkboxWithTitle: "Correct timing by listening to the song (experimental)",
+                                    target: nil, action: nil)
+    private lazy var autoSyncLabel = info("")
+    private lazy var lyricLead = SliderItemView(title: "Show lines early",
+                                                range: Settings.leadRange,
+                                                value: Double(Settings.shared.lyricLeadMs),
+                                                width: 500,
+                                                format: { String(format: "%.1f s before they are sung", $0 / 1000) })
     private lazy var globalOffset = SliderItemView(title: "Global lyric timing",
                                                    range: Settings.offsetRange,
                                                    value: Double(Settings.shared.globalOffsetMs),
@@ -84,7 +106,7 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
     private var loggedIn = false
     private var isAuthorizing = false
     private var canRemoveCredentials = false
-    private var currentAccountState: LyricsPopoverAccountState = .needsClientID
+    private var currentAccountState: PlayerAccountState = .needsClientID
     private var latestLibraryProgress: LibraryProgress?
     private var announcedLibraryStage: LibraryPhase?
 
@@ -105,7 +127,7 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { fatalError() }
 
     func show(section: PreferencesSection? = nil,
-              accountState: LyricsPopoverAccountState,
+              accountState: PlayerAccountState,
               currentSongOffset: Int?,
               currentSongTitle: String?) {
         refresh(accountState: accountState,
@@ -117,7 +139,7 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
         window?.makeKeyAndOrderFront(nil)
     }
 
-    func refresh(accountState: LyricsPopoverAccountState,
+    func refresh(accountState: PlayerAccountState,
                  currentSongOffset: Int?,
                  currentSongTitle: String?) {
         currentAccountState = accountState
@@ -163,6 +185,7 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
             : (accountState.isStorageFailure ? "Remove Credentials" : "Log Out")
         logoutButton.isEnabled = canRemoveCredentials
 
+        launchAtLogin.state = AppInfo.isPackaged && LaunchAtLogin.isEnabled ? .on : .off
         widthSlider.setValue(Settings.shared.width)
         widthPreset.selectedSegment = MenuBarWidthPreset.matching(Settings.shared.width)
             .flatMap { MenuBarWidthPreset.allCases.firstIndex(of: $0) } ?? -1
@@ -171,6 +194,8 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
         alignmentPopup.selectItem(at: LyricTextAlignment.allCases.firstIndex(of: UISettings.shared.lyricAlignment) ?? 0)
         followLyrics.state = UISettings.shared.followLyrics ? .on : .off
         providerPopup.selectItem(at: LyricsProviderKind.allCases.firstIndex(of: Settings.shared.provider) ?? 0)
+        autoSync.state = Settings.shared.autoSync ? .on : .off
+        lyricLead.setValue(Double(Settings.shared.lyricLeadMs))
         globalOffset.setValue(Double(Settings.shared.globalOffsetMs))
         songOffset.setValue(Double(currentSongOffset ?? 0))
         songOffset.isEnabled = currentSongOffset != nil
@@ -248,20 +273,31 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
 
     private func generalControls() -> [NSView] {
         let openBehavior = info("Left-click always opens Lyrbar. Control-click or right-click opens the quick menu.")
-        let launch = NSButton(checkboxWithTitle: "Launch Lyrbar at login", target: nil, action: nil)
-        launch.isEnabled = false
-        launch.toolTip = "This becomes available when Lyrbar is packaged as an application."
-        let launchNote = info("Launch at Login will be enabled during the signed application packaging step.")
-        let keyboard = info("All popover controls support Full Keyboard Access. Lyric rows and the playback position are also exposed to VoiceOver.")
+        launchAtLogin.target = self
+        launchAtLogin.action = #selector(launchAtLoginChanged)
+        launchAtLogin.isEnabled = AppInfo.isPackaged
+        let launchNote = info(AppInfo.isPackaged
+            ? "You can also change this in System Settings → General → Login Items."
+            : "Available in the packaged app, not when Lyrbar runs from source.")
+        let updates = NSButton(title: "Check for Updates…", target: self, action: #selector(updatesTapped))
+        let report = NSButton(title: "Report a Problem…", target: self, action: #selector(reportTapped))
+        let about = NSStackView(views: [updates, report])
+        about.spacing = 8
+        let keyboard = info("All player controls support Full Keyboard Access. Lyric rows and the playback position are also exposed to VoiceOver.")
         return [sectionLabel("Interaction"), openBehavior,
-                sectionLabel("Startup"), launch, launchNote,
-                sectionLabel("Accessibility"), keyboard]
+                sectionLabel("Startup"), launchAtLogin, launchNote,
+                sectionLabel("Accessibility"), keyboard,
+                sectionLabel("About"), info("Lyrbar \(AppInfo.version)"), about]
     }
 
     private func appearanceControls() -> [NSView] {
         widthPreset.target = self
         widthPreset.action = #selector(widthPresetChanged)
         widthPreset.setAccessibilityLabel("Menu bar width preset")
+        widthSlider.onPreview = { [weak self] value in
+            Settings.shared.width = value
+            self?.onWidthChanged?(value)
+        }
         widthSlider.onChange = { [weak self] value in
             Settings.shared.width = value
             self?.widthPreset.selectedSegment = -1
@@ -283,9 +319,10 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
 
         followLyrics.target = self
         followLyrics.action = #selector(followPreferenceChanged)
-        let systemNote = info("Motion, transparency, contrast, and accent colors follow your macOS Accessibility and Appearance settings.")
+        let systemNote = info("Motion and light or dark appearance follow macOS. The player takes its color from the album cover.")
 
-        return [sectionLabel("Menu Bar"), widthPreset, widthSlider, scrollLongLines,
+        let widthNote = info("You can also drag the left edge of the menu bar item. Lyrbar never grows past the free space beside the notch.")
+        return [sectionLabel("Menu Bar"), widthPreset, widthSlider, widthNote, scrollLongLines,
                 sectionLabel("Full Lyrics"), fontSlider, alignmentRow, followLyrics, systemNote]
     }
 
@@ -296,6 +333,13 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
         providerPopup.action = #selector(providerChanged)
         providerPopup.setAccessibilityLabel("Lyrics provider")
 
+        autoSync.target = self
+        autoSync.action = #selector(autoSyncChanged)
+        autoSync.isEnabled = SongListener.isSupported
+        autoSyncLabel.isHidden = autoSyncStatus.isEmpty
+        lyricLead.onChange = { value in
+            Settings.shared.lyricLeadMs = Int((value / 100).rounded()) * 100
+        }
         globalOffset.onChange = { [weak self] value in self?.onGlobalOffsetChanged?(Int(value)) }
         songOffset.onChange = { [weak self] value in self?.onSongOffsetChanged?(Int(value)) }
 
@@ -306,11 +350,17 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
         nudge.orientation = .horizontal
         nudge.spacing = 8
         let timingHelp = info("Positive values show lyrics earlier; negative values show them later. Dragging previews the value and saves once you release.")
-        let matchingHelp = info("Use Fix Lyrics in the popover to compare candidate labels, providers, and previews. Excluding a wrong match is undoable.")
+        let matchingHelp = info("Use Fix Lyrics in the player’s … menu to compare candidate labels, providers, and previews. Excluding a wrong match is undoable.")
 
         return [sectionLabel("Source"), labelledRow("Provider", control: providerPopup),
                 info("Auto checks available providers. Track metadata is sent only to the selected lyrics services."),
-                sectionLabel("Timing"), globalOffset, songOffset, nudge, timingHelp,
+                sectionLabel("Timing"), lyricLead,
+                info("Gives you a moment to read a line before it is sung. If lyrics are off for a song, correct that below instead."),
+                globalOffset, songOffset, nudge, timingHelp,
+                sectionLabel("Auto-Sync"), autoSync, autoSyncLabel,
+                info(SongListener.isSupported
+                     ? "Lyrbar compares the words it hears with the lyrics and corrects them when they are clearly off. It listens to Spotify, or to all sound of the browser that plays, but not while that browser uses the microphone. Everything stays on this Mac and nothing is recorded to disk. macOS asks for permission and shows an indicator while Lyrbar listens."
+                     : "Needs macOS 26."),
                 sectionLabel("Matching"), matchingHelp]
     }
 
@@ -396,7 +446,7 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
         recoveryButtons.orientation = .horizontal
         recoveryButtons.spacing = 8
 
-        let permissions = info("Lyrbar requests playback state and control access. Library, playlist, top-track, and recent-track access are used only when you explicitly build the local lyrics library.")
+        let permissions = info("Lyrbar requests playback state and control access, and permission to change Liked Songs, which only the heart button uses. Library, playlist, top-track, and recent-track access are used only when you explicitly build the local lyrics library.")
         let security = info("Only a Client ID is needed. OAuth tokens are kept in macOS Keychain; Lyrbar never asks for your Spotify password or Client Secret.")
         return [accountStatus, accountDetail, recoveryButtons,
                 sectionLabel("Client ID"), clientRow,
@@ -432,7 +482,7 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
         stack.edgeInsets = NSEdgeInsets(top: 22, left: 26, bottom: 22, right: 26)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        let document = NSView()
+        let document = TopAlignedView()
         document.translatesAutoresizingMaskIntoConstraints = false
         document.addSubview(stack)
         let scroll = NSScrollView()
@@ -516,6 +566,27 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
         let index = providerPopup.indexOfSelectedItem
         guard LyricsProviderKind.allCases.indices.contains(index) else { return }
         onProviderChanged?(LyricsProviderKind.allCases[index])
+    }
+
+    @objc private func launchAtLoginChanged() {
+        do {
+            try LaunchAtLogin.set(launchAtLogin.state == .on)
+        } catch where !LaunchAtLogin.needsApproval {
+            let alert = NSAlert()
+            alert.messageText = "Could not change the login item"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        } catch {}
+        if launchAtLogin.state == .on, LaunchAtLogin.needsApproval { LaunchAtLogin.openSystemSettings() }
+        launchAtLogin.state = LaunchAtLogin.isEnabled ? .on : .off
+    }
+
+    @objc private func updatesTapped() { NSWorkspace.shared.open(AppInfo.releases) }
+    @objc private func reportTapped() { NSWorkspace.shared.open(AppInfo.issues) }
+
+    @objc private func autoSyncChanged() {
+        Settings.shared.autoSync = autoSync.state == .on
+        onAutoSyncChanged?()
     }
 
     @objc private func nudgeGlobalEarlier() { adjustGlobalOffset(by: -100) }

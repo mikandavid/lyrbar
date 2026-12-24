@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>Lyrbar</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Lyrbar listens to the song that is playing to correct the timing of its lyrics. The sound is processed on this Mac and is not saved.</string>
+</dict>
+</plist>

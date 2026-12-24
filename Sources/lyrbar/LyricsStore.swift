@@ -87,6 +87,24 @@ final class LyricsStore {
             return
         }
 
+        openDatabase()
+        // A damaged file would otherwise disable the library for good. Keep it
+        // under another name and start a new one.
+        if case .sqlite(_, let code, _)? = latestError,
+           [SQLITE_NOTADB, SQLITE_CORRUPT].contains(code & 0xff) {
+            if db != nil { sqlite3_close(db); db = nil }
+            let stamp = Int(Date().timeIntervalSince1970)
+            for suffix in ["", "-wal", "-shm"] {
+                try? FileManager.default.moveItem(
+                    atPath: databaseURL.path + suffix,
+                    toPath: databaseURL.path + ".damaged-\(stamp)" + suffix)
+            }
+            latestError = nil
+            openDatabase()
+        }
+    }
+
+    private func openDatabase() {
         let openCode = sqlite3_open_v2(databaseURL.path, &db,
                                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
                                        nil)

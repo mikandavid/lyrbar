@@ -31,19 +31,26 @@ enum SpotifyError: LocalizedError {
         case .noActiveDevice:
             return "No active Spotify device. Start Spotify on a device and try again."
         case .rateLimited(let retryAfter):
-            return "Spotify is busy. Try again in \(max(1, Int(retryAfter.rounded(.up)))) seconds."
+            return "Spotify is busy. Try again in \(waitDescription(retryAfter))."
         case .decoding(let message):
             return "Spotify returned data Lyrbar could not read: \(message)"
         }
     }
 }
 
-private actor SpotifyRateGate {
+actor SpotifyRateGate {
     static let shared = SpotifyRateGate()
     private var nextAllowed = Date.distantPast
 
-    func wait() async throws {
+    /// Longer waits fail right away, so the reason can be shown and a button
+    /// pressed now does not take effect a minute later.
+    @TaskLocal static var patience: TimeInterval = 5
+
+    func wait(isCommand: Bool) async throws {
         let delay = nextAllowed.timeIntervalSinceNow
+        if delay > (isCommand ? 1 : Self.patience) {
+            throw SpotifyError.rateLimited(retryAfter: delay)
+        }
         if delay > 0 {
             try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
         }
@@ -59,7 +66,13 @@ final class SpotifyClient {
     private let auth: SpotifyAuth
     init(auth: SpotifyAuth) { self.auth = auth }
 
-    private struct APIResponse { var data: Data; var status: Int }
+    private struct APIResponse {
+        var data: Data
+        var status: Int
+        /// Best guess of when Spotify answered: halfway between asking and
+        /// hearing back. Using the arrival time makes lyrics late by the way back.
+        var answeredAt: TimeInterval
+    }
 
     private func perform(_ request: URLRequest, allowing allowedStatuses: Set<Int> = [],
                          maxRetries: Int = 2) async throws -> APIResponse {
@@ -68,20 +81,30 @@ final class SpotifyClient {
         // GET and PUT requests used here are safe to repeat; POST is not.
         let mayRetryNetworkFailure = request.httpMethod == nil
             || request.httpMethod == "GET" || request.httpMethod == "PUT"
+        let isCommand = request.httpMethod != nil && request.httpMethod != "GET"
+        var refusedToken: String?
         while true {
             try Task.checkCancellation()
-            try await SpotifyRateGate.shared.wait()
-            let token = try await auth.validAccessToken()
+            try await SpotifyRateGate.shared.wait(isCommand: isCommand)
+            let token = try await auth.validAccessToken(refusing: refusedToken)
             var request = request
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             do {
+                let askedAt = ProcessInfo.processInfo.systemUptime
                 let (data, response) = try await AppNetwork.session.data(for: request)
+                let receivedAt = ProcessInfo.processInfo.systemUptime
                 guard let http = response as? HTTPURLResponse else {
                     throw SpotifyError.invalidResponse
                 }
                 if (200...299).contains(http.statusCode)
                     || allowedStatuses.contains(http.statusCode) {
-                    return APIResponse(data: data, status: http.statusCode)
+                    return APIResponse(
+                        data: data, status: http.statusCode,
+                        answeredAt: receivedAt - min(0.5, (receivedAt - askedAt) / 2))
+                }
+                if http.statusCode == 401, refusedToken == nil {
+                    refusedToken = token
+                    continue
                 }
                 if http.statusCode == 429 {
                     if case .quotaExceeded = classifySpotifyError(
@@ -91,7 +114,7 @@ final class SpotifyClient {
                     }
                     let delay = spotifyRetryDelay(http, attempt: attempt)
                     await SpotifyRateGate.shared.deferRequests(by: delay)
-                    if attempt < maxRetries {
+                    if !isCommand, delay <= SpotifyRateGate.patience, attempt < maxRetries {
                         try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                         attempt += 1
                         continue
@@ -129,7 +152,7 @@ final class SpotifyClient {
         catch { throw SpotifyError.decoding(error.localizedDescription) }
     }
 
-    private struct CurrentlyPlaying: Decodable {
+    private struct PlaybackState: Decodable {
         struct Item: Decodable {
             struct Artist: Decodable { var name: String }
             struct Album: Decodable {
@@ -143,24 +166,46 @@ final class SpotifyClient {
             var album: Album
             var duration_ms: Int
         }
+        struct Device: Decodable {
+            var id: String?
+            var name: String?
+            var type: String?
+            var volume_percent: Int?
+            var supports_volume: Bool?
+        }
         var is_playing: Bool
         var progress_ms: Int?
         var item: Item?
+        var device: Device?
+        var shuffle_state: Bool?
+        var repeat_state: String?
     }
 
-    /// Fetches the currently playing track, or nil when nothing is playing
+    /// Fetches the full playback state, or nil when nothing is playing
     /// (HTTP 204) or only an ad / non-track is active.
-    func currentlyPlaying() async throws -> NowPlaying? {
-        var req = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player/currently-playing")!)
+    /// `playsOther` is true while a podcast, a local file, or an ad plays.
+    func currentlyPlaying() async throws -> (track: NowPlaying?, playsOther: Bool) {
+        var req = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player")!)
         req.timeoutInterval = 10
         let response = try await perform(req, allowing: [204])
-        if response.status == 204 { return nil }
-        let cp = try decode(CurrentlyPlaying.self, from: response.data)
+        if response.status == 204 { return (nil, false) }
+        let track = try Self.nowPlaying(from: response.data, capturedAt: response.answeredAt)
+        return (track, track == nil && Self.isPlaying(response.data))
+    }
+
+    static func isPlaying(_ data: Data) -> Bool {
+        (try? JSONDecoder().decode(PlaybackState.self, from: data))?.is_playing ?? false
+    }
+
+    static func nowPlaying(from data: Data, capturedAt: TimeInterval) throws -> NowPlaying? {
+        let cp: PlaybackState
+        do { cp = try JSONDecoder().decode(PlaybackState.self, from: data) }
+        catch { throw SpotifyError.decoding(error.localizedDescription) }
         guard let item = cp.item, let id = item.id else { return nil }
 
         // Pick the artwork closest to the size we render (~160px).
-        let imgs = item.album.images ?? []
-        let art = imgs.min(by: { abs(($0.width ?? 0) - 160) < abs(($1.width ?? 0) - 160) })?.url
+        let art = Self.artworkURL((item.album.images ?? []).map { ($0.url, $0.width) },
+                                  closestTo: 160)
 
         return NowPlaying(
             trackId: id,
@@ -171,16 +216,36 @@ final class SpotifyClient {
             progressMs: cp.progress_ms ?? 0,
             isPlaying: cp.is_playing,
             artworkURL: art,
-            capturedAt: ProcessInfo.processInfo.systemUptime
+            capturedAt: capturedAt,
+            shuffle: cp.shuffle_state ?? false,
+            repeatMode: RepeatMode(rawValue: cp.repeat_state ?? "") ?? .off,
+            device: cp.device.map {
+                PlaybackDevice(id: $0.id, name: $0.name ?? "Spotify", type: $0.type ?? "",
+                               volumePercent: $0.volume_percent,
+                               supportsVolume: $0.supports_volume ?? ($0.volume_percent != nil))
+            }
         )
     }
 
-    struct QueuedTrack { let id: String; let query: TrackQuery }
+    private static func artworkURL(_ images: [(url: String, width: Int?)],
+                                   closestTo size: Int) -> String? {
+        images.min(by: { abs(($0.width ?? 0) - size) < abs(($1.width ?? 0) - size) })?.url
+    }
+
+    struct QueuedTrack {
+        let id: String
+        let query: TrackQuery
+        var artworkURL: String? = nil
+    }
 
     private struct QueueResp: Decodable {
         struct QItem: Decodable {
             struct Artist: Decodable { var name: String }
-            struct Album: Decodable { var name: String }
+            struct Album: Decodable {
+                struct Img: Decodable { var url: String; var width: Int? }
+                var name: String
+                var images: [Img]?
+            }
             var id: String?
             var name: String?
             var artists: [Artist]?
@@ -205,7 +270,9 @@ final class SpotifyClient {
                 title: name,
                 artist: artists.map(\.name).joined(separator: ", "),
                 album: item.album?.name ?? "",
-                durationSec: (item.duration_ms ?? 0) / 1000)))
+                durationSec: (item.duration_ms ?? 0) / 1000),
+                artworkURL: Self.artworkURL(
+                    (item.album?.images ?? []).map { ($0.url, $0.width) }, closestTo: 64)))
             if out.count >= limit { break }
         }
         return out
@@ -575,6 +642,39 @@ final class SpotifyClient {
         _ = try await perform(req)
     }
 
+    func setShuffle(_ enabled: Bool) async throws {
+        try await playerCommand("shuffle?state=\(enabled)", method: "PUT")
+    }
+
+    func setRepeat(_ mode: RepeatMode) async throws {
+        try await playerCommand("repeat?state=\(mode.rawValue)", method: "PUT")
+    }
+
+    func setVolume(_ percent: Int) async throws {
+        try await playerCommand("volume?volume_percent=\(min(100, max(0, percent)))", method: "PUT")
+    }
+
+    // MARK: Liked Songs
+
+    private func libraryURL(_ path: String, trackId: String) -> URL {
+        var components = URLComponents(string: "https://api.spotify.com/v1/me/library\(path)")!
+        components.queryItems = [.init(name: "uris", value: "spotify:track:\(trackId)")]
+        return components.url!
+    }
+
+    func isLiked(_ trackId: String) async throws -> Bool {
+        let data = try await authedGET(libraryURL("/contains", trackId: trackId))
+        return try decode([Bool].self, from: data).first ?? false
+    }
+
+    func setLiked(_ liked: Bool, trackId: String) async throws {
+        var req = URLRequest(url: libraryURL("", trackId: trackId))
+        req.httpMethod = liked ? "PUT" : "DELETE"
+        req.setValue("0", forHTTPHeaderField: "Content-Length")
+        req.timeoutInterval = 10
+        _ = try await perform(req)
+    }
+
     // MARK: Devices (Spotify Connect)
 
     /// A Spotify Connect playback device.
@@ -586,7 +686,9 @@ final class SpotifyClient {
         let volumePercent: Int?
 
         /// An SF Symbol that roughly matches the device type.
-        var symbolName: String {
+        var symbolName: String { Self.symbolName(for: type) }
+
+        static func symbolName(for type: String) -> String {
             switch type.lowercased() {
             case "computer":            return "laptopcomputer"
             case "smartphone":          return "iphone"
@@ -656,10 +758,20 @@ final class SpotifyClient {
     }
 }
 
-private func spotifyRetryDelay(_ response: HTTPURLResponse, attempt: Int) -> TimeInterval {
+/// "20 seconds", "5 minutes", "3 hours"
+func waitDescription(_ seconds: TimeInterval) -> String {
+    let seconds = max(1, seconds)
+    let (count, unit) = seconds < 90 ? (seconds, "second")
+        : seconds < 5400 ? (seconds / 60, "minute") : (seconds / 3600, "hour")
+    let number = Int(count.rounded(.up))
+    return "\(number) \(unit)\(number == 1 ? "" : "s")"
+}
+
+func spotifyRetryDelay(_ response: HTTPURLResponse, attempt: Int) -> TimeInterval {
     if let value = response.value(forHTTPHeaderField: "Retry-After"),
        let seconds = TimeInterval(value.trimmingCharacters(in: .whitespacesAndNewlines)) {
-        return min(60, max(0.25, seconds))
+        // Asking again too early can prolong the block.
+        return min(86_400, max(0.25, seconds))
     }
     return min(30, pow(2, Double(attempt + 1)))
 }

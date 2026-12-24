@@ -56,25 +56,30 @@ final class UISettings {
         static let followLyrics = "followLyrics"
     }
 
+    static let lyricFontRange: ClosedRange<Double> = 15...30
+    private static func clampedFontSize(_ value: Double) -> Double {
+        min(max(value, lyricFontRange.lowerBound), lyricFontRange.upperBound)
+    }
+
     private let defaults: UserDefaults
 
     private init() {
-        defaults = UserDefaults(suiteName: "com.lyrbar.app") ?? .standard
+        defaults = .lyrbar
         defaults.register(defaults: [
-            Key.lyricFontSize: 13.0,
-            Key.lyricAlignment: LyricTextAlignment.center.rawValue,
+            Key.lyricFontSize: 23.0,
+            Key.lyricAlignment: LyricTextAlignment.leading.rawValue,
             Key.followLyrics: true,
         ])
     }
 
     var lyricFontSize: Double {
-        get { min(max(defaults.double(forKey: Key.lyricFontSize), 11), 22) }
-        set { defaults.set(min(max(newValue, 11), 22), forKey: Key.lyricFontSize) }
+        get { Self.clampedFontSize(defaults.double(forKey: Key.lyricFontSize)) }
+        set { defaults.set(Self.clampedFontSize(newValue), forKey: Key.lyricFontSize) }
     }
 
     var lyricAlignment: LyricTextAlignment {
         get {
-            LyricTextAlignment(rawValue: defaults.string(forKey: Key.lyricAlignment) ?? "") ?? .center
+            LyricTextAlignment(rawValue: defaults.string(forKey: Key.lyricAlignment) ?? "") ?? .leading
         }
         set { defaults.set(newValue.rawValue, forKey: Key.lyricAlignment) }
     }

@@ -15,6 +15,12 @@ let package = Package(
                 // main-actor-driven menu bar app and full strict-concurrency
                 // checking adds noise without real safety benefit here.
                 .swiftLanguageMode(.v5)
+            ],
+            linkerSettings: [
+                // The text macOS shows when auto-sync first asks to listen.
+                .unsafeFlags(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
+                              "-Xlinker", "__info_plist",
+                              "-Xlinker", Context.packageDirectory + "/Support/Info.plist"])
             ]
         ),
         .testTarget(

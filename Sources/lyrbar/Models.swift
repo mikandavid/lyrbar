@@ -1,6 +1,30 @@
 import Foundation
 import CryptoKit
 
+enum RepeatMode: String, Equatable, Sendable {
+    case off
+    case context
+    case track
+
+    /// The order Spotify's own clients step through.
+    var next: RepeatMode {
+        switch self {
+        case .off: return .context
+        case .context: return .track
+        case .track: return .off
+        }
+    }
+}
+
+/// The Spotify Connect device a playback snapshot came from.
+struct PlaybackDevice: Equatable, Sendable {
+    var id: String?
+    var name: String
+    var type: String
+    var volumePercent: Int?
+    var supportsVolume: Bool
+}
+
 /// A snapshot of Spotify playback at a point in time.
 struct NowPlaying: Equatable {
     var trackId: String
@@ -15,6 +39,15 @@ struct NowPlaying: Equatable {
     /// Monotonic timestamp captured when this snapshot was fetched, used to
     /// extrapolate the current position between polls.
     var capturedAt: TimeInterval
+    var shuffle = false
+    var repeatMode: RepeatMode = .off
+    var device: PlaybackDevice?
+
+    /// True playback position extrapolated to `now`, without any lyric offset.
+    func position(at now: TimeInterval) -> Int {
+        guard isPlaying else { return progressMs }
+        return progressMs + Int((now - capturedAt) * 1000)
+    }
 
     var query: TrackQuery {
         TrackQuery(title: title, artist: artist, album: album, durationSec: durationMs / 1000)

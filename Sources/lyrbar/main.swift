@@ -47,6 +47,11 @@ func runCLI(_ args: [String]) -> Bool {
             )
             exit(1)
         }
+    case "version", "--version":
+        print(MainActor.assumeIsolated { AppInfo.version })
+        exit(0)
+    case "listen":
+        SongListener.run(language: args.count > 1 ? args[1] : "en")   // exits inside
     case "warmup":
         runWarmup()   // exits inside
     case "status-config":

@@ -98,6 +98,14 @@ final class LibraryBuilder {
 
     func run(client: SpotifyClient, store: LyricsStore, kind: LyricsProviderKind,
              progress: @escaping (LibraryProgress) -> Void) async -> Result {
+        // Nobody waits for a single request here, so sit out short rate limits.
+        await SpotifyRateGate.$patience.withValue(60) {
+            await runPatiently(client: client, store: store, kind: kind, progress: progress)
+        }
+    }
+
+    private func runPatiently(client: SpotifyClient, store: LyricsStore, kind: LyricsProviderKind,
+                              progress: @escaping (LibraryProgress) -> Void) async -> Result {
         guard beginRun() else {
             return Result(added: 0, scanned: 0, totalTracks: store.trackCount(),
                           sources: "", note: "A library update is already running.",

@@ -16,106 +16,117 @@ final class LyricsLayoutTests: XCTestCase {
         }
     }
 
-    func testLongLyricRowsWrapVerticallyWithoutRequestingDocumentWidth() {
-        let short = LyricRowView(
-            line: LyricLine(timeMs: 0, text: "A short lyric"),
-            textSize: 15,
-            alignment: .center)
-        let long = LyricRowView(
-            line: LyricLine(
-                timeMs: 1_000,
-                text: String(repeating: "This lyric must wrap inside the popover width. ",
-                             count: 12)),
-            textSize: 15,
-            alignment: .center)
+    func testLongLyricRowsWrapInsteadOfWidening() {
+        let short = row("A short lyric")
+        let long = row(String(repeating: "This lyric must wrap inside the panel. ", count: 12))
 
-        short.frame.size.width = 240
-        long.frame.size.width = 240
+        let shortHeight = short.fit(width: 240)
+        let longHeight = long.fit(width: 240)
 
-        XCTAssertEqual(long.intrinsicContentSize.width, NSView.noIntrinsicMetric)
-        XCTAssertLessThanOrEqual(long.fittingSize.width,
-                                 LyricsPopoverController.standardContentSize.width)
-        XCTAssertGreaterThan(long.intrinsicContentSize.height,
-                             short.intrinsicContentSize.height * 2)
-    }
-
-    func testLyricLabelHitResolvesToSeekButtonAtAnOffsetFrame() {
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 300))
-        let row = LyricRowView(
-            line: LyricLine(timeMs: 2_000, text: "Clickable lyric"),
-            textSize: 15,
-            alignment: .center)
-        row.translatesAutoresizingMaskIntoConstraints = true
-        row.frame = NSRect(x: 20, y: 120, width: 240, height: 48)
-        container.addSubview(row)
-        container.layoutSubtreeIfNeeded()
-
-        XCTAssertTrue(row.hitTest(NSPoint(x: 30, y: 130)) === row)
-        XCTAssertNil(row.hitTest(NSPoint(x: 30, y: 30)))
-    }
-
-    func testPopoverKeepsLongLyricsInsideVisibleWidthAcrossSongChanges() throws {
-        let engine = LyricsEngine(client: SpotifyClient(auth: SpotifyAuth()))
-        let controller = LyricsPopoverController(engine: engine)
-        let window = NSWindow(contentViewController: controller)
-        window.setContentSize(LyricsPopoverController.standardContentSize)
-        controller.updateUpNext(UpNext(
-            title: "Takedown",
-            artist: "HUNTR/X, EJAE, AUDREY NUNA, REI AMI, KPop Demon Hunters Cast"))
-        controller.replaceSyncedLyricsForTesting([
-            LyricLine(
-                timeMs: 0,
-                text: "I got you on my radar, soon you're gonna be with me six feet under"),
-            LyricLine(timeMs: 1_000, text: "A short lyric"),
-        ])
-        layout(window)
-
-        XCTAssertEqual(controller.view.frame.width,
-                       LyricsPopoverController.standardContentSize.width,
-                       accuracy: 0.5)
-        assertLyricsAreHorizontallyBounded(in: controller)
-        let longHeight = try XCTUnwrap(controller.lyricsRowsForTesting.first).frame.height
-        XCTAssertGreaterThan(longHeight, 30)
-
-        controller.replaceSyncedLyricsForTesting([
-            LyricLine(timeMs: 0, text: "The next song has loaded"),
-        ])
-        layout(window)
-
-        XCTAssertEqual(controller.lyricsRowsForTesting.count, 1)
-        assertLyricsAreHorizontallyBounded(in: controller)
-        XCTAssertEqual(controller.lyricsScrollViewForTesting.contentView.bounds.origin.x,
-                       0, accuracy: 0.5)
-    }
-
-    private func layout(_ window: NSWindow) {
-        // The lyric row updates its preferred wrapping width during the first
-        // pass, so exercise the follow-up intrinsic-height pass as AppKit does.
-        window.contentView?.layoutSubtreeIfNeeded()
-        window.contentView?.layoutSubtreeIfNeeded()
-    }
-
-    private func assertLyricsAreHorizontallyBounded(
-        in controller: LyricsPopoverController,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) {
-        let scroll = controller.lyricsScrollViewForTesting
-        let clipWidth = scroll.contentView.bounds.width
-        let document = scroll.documentView
-        XCTAssertNotNil(document, file: file, line: line)
-        XCTAssertLessThanOrEqual(document?.frame.width ?? .infinity,
-                                 clipWidth + 0.5, file: file, line: line)
-
-        for row in controller.lyricsRowsForTesting {
-            XCTAssertLessThanOrEqual(row.frame.width, clipWidth + 0.5,
-                                     file: file, line: line)
-            let label = row.subviews.compactMap { $0 as? NSTextField }.first
-            XCTAssertNotNil(label, file: file, line: line)
-            XCTAssertGreaterThanOrEqual(label?.frame.minX ?? -.infinity,
-                                        row.bounds.minX - 0.5, file: file, line: line)
-            XCTAssertLessThanOrEqual(label?.frame.maxX ?? .infinity,
-                                     row.bounds.maxX + 0.5, file: file, line: line)
+        XCTAssertGreaterThan(longHeight, shortHeight * 2)
+        for view in long.subviews {
+            XCTAssertLessThanOrEqual(view.frame.maxX, 240.5)
         }
+    }
+
+    func testBecomingCurrentNeverChangesARowsHeight() {
+        let line = row("I'm still standing where you left your coat, salt in the collar")
+        let before = line.fit(width: 260)
+        line.setCurrent(true, distance: 0, browsing: false, animated: false)
+        XCTAssertEqual(line.fit(width: 260), before)
+    }
+
+    func testLyricTextHitResolvesToSeekButtonAtAnOffsetFrame() {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 300))
+        let line = row("Clickable lyric")
+        line.frame = NSRect(x: 20, y: 120, width: 240, height: 48)
+        container.addSubview(line)
+
+        XCTAssertTrue(line.hitTest(NSPoint(x: 30, y: 130)) === line)
+        XCTAssertNil(line.hitTest(NSPoint(x: 30, y: 30)))
+    }
+
+    func testSongStartsAtTheTopAndThenKeepsTheCurrentLineAtOneHeight() {
+        let list = LyricsListView(frame: NSRect(x: 0, y: 0, width: 400, height: 446))
+        let song = (0..<30).map {
+            LyricLine(timeMs: $0 * 1_000, text: $0 % 4 == 0
+                ? "A much longer line that has to wrap onto a second row here" : "Short line")
+        }
+        func visible() -> NSRect { list.scrollView.contentView.bounds }
+        func show() {
+            list.showSynced(song, textSize: 23, alignment: .left)
+            list.layoutSubtreeIfNeeded()
+        }
+        show()
+
+        // Before the first line, and during the first ones, nothing moves.
+        for index in [nil, 0, 1, 2] {
+            list.setCurrent(index, animated: false)
+            XCTAssertEqual(visible().minY, 0)
+        }
+        XCTAssertLessThan(list.rows[0].frame.minY, 12)
+        for index in [8, 17, 29] {
+            list.setCurrent(index, animated: false)
+            XCTAssertEqual(list.rows[index].frame.midY - visible().minY, 446 * 0.38, accuracy: 1,
+                           "line \(index)")
+            XCTAssertEqual(visible().minX, 0)
+        }
+        // The same song again, and the next one, start over at the top.
+        list.setCurrent(nil, animated: false)
+        XCTAssertEqual(visible().minY, 0)
+        list.setCurrent(29, animated: false)
+        show()
+        XCTAssertEqual(visible().minY, 0)
+    }
+
+    func testWithoutFollowingTheListOnlyMovesWhenAsked() {
+        let list = LyricsListView(frame: NSRect(x: 0, y: 0, width: 400, height: 446))
+        list.followsAutomatically = false
+        list.showSynced((0..<30).map { LyricLine(timeMs: $0 * 1_000, text: "Line \($0)") },
+                        textSize: 23, alignment: .left)
+        list.layoutSubtreeIfNeeded()
+        let start = list.scrollView.contentView.bounds.minY
+
+        list.setCurrent(20, animated: false)
+        XCTAssertEqual(list.scrollView.contentView.bounds.minY, start)
+        list.resumeFollowing()
+        XCTAssertGreaterThan(list.scrollView.contentView.bounds.minY, start + 200)
+    }
+
+    func testPanelKeepsItsSizeAcrossSongsAndStates() {
+        let engine = LyricsEngine(client: SpotifyClient(auth: SpotifyAuth()))
+        let controller = PlayerViewController(engine: engine)
+        let panel = PlayerPanel(contentViewController: controller)
+        XCTAssertEqual(panel.frame.size, PlayerTheme.panelSize)
+
+        let long = String(repeating: "six feet under ", count: 20)
+        for text in [long, "short", long] {
+            controller.lyricsListForTesting.showSynced(
+                [LyricLine(timeMs: 0, text: text)], textSize: 30, alignment: .center)
+            panel.contentView?.layoutSubtreeIfNeeded()
+            XCTAssertEqual(panel.frame.size, PlayerTheme.panelSize)
+        }
+        for state in [PlayerAccountState.needsClientID, .needsLogin, .authorizing, .ready] {
+            controller.accountState = state
+            controller.reload()
+            panel.contentView?.layoutSubtreeIfNeeded()
+            XCTAssertEqual(panel.frame.size, PlayerTheme.panelSize)
+        }
+    }
+
+    func testPanelStaysOnScreen() {
+        let screen = NSRect(x: 0, y: 0, width: 1710, height: 1074)
+        let size = PlayerTheme.panelSize
+        let nearEdge = PlayerPanelPresenter.origin(
+            for: size, below: NSRect(x: 1650, y: 1074, width: 50, height: 33), in: screen)
+        XCTAssertEqual(nearEdge.x, 1710 - 400 - 8)
+        let centered = PlayerPanelPresenter.origin(
+            for: size, below: NSRect(x: 900, y: 1074, width: 300, height: 33), in: screen)
+        XCTAssertEqual(centered.x, 850)
+        XCTAssertLessThan(centered.y + size.height, 1074)
+    }
+
+    private func row(_ text: String) -> LyricRowView {
+        LyricRowView(line: LyricLine(timeMs: 2_000, text: text), textSize: 15, alignment: .left)
     }
 }

@@ -280,8 +280,9 @@ final class SpotifyAuth: @unchecked Sendable {
 
     // MARK: Token access / refresh
 
-    /// Returns a valid access token, refreshing if it is expired or near expiry.
-    func validAccessToken() async throws -> String {
+    /// Returns a valid access token, refreshing if it is expired or near expiry,
+    /// or if Spotify just refused it although it looked valid.
+    func validAccessToken(refusing refused: String? = nil) async throws -> String {
         try Task.checkCancellation()
         let generation = currentSessionGeneration()
 
@@ -297,7 +298,7 @@ final class SpotifyAuth: @unchecked Sendable {
             throw AuthError.tokenStorageFailed(error.localizedDescription)
         }
 
-        if Date().timeIntervalSince1970 < tokens.expiresAt - 30 {
+        if tokens.accessToken != refused, Date().timeIntervalSince1970 < tokens.expiresAt - 30 {
             try validateSessionGeneration(generation)
             return tokens.accessToken
         }
@@ -329,6 +330,12 @@ final class SpotifyAuth: @unchecked Sendable {
 
         let id = UUID()
         let task = Task<String, Error> { [self] in
+            // Another refresh may have finished since the caller read the tokens.
+            // Each refresh token should only be used once.
+            if let latest = try? store.loadThrowing(), latest.accessToken != tokens.accessToken,
+               Date().timeIntervalSince1970 < latest.expiresAt - 30 {
+                return latest.accessToken
+            }
             var request = URLRequest(url: URL(string: "https://accounts.spotify.com/api/token")!)
             request.httpMethod = "POST"
             request.timeoutInterval = 20
@@ -395,6 +402,13 @@ final class SpotifyAuth: @unchecked Sendable {
         guard let http = response as? HTTPURLResponse else {
             throw AuthError.tokenExchangeFailed("Spotify returned an invalid response.")
         }
+        // An outage says nothing about the login. Only a refusal ends it.
+        if http.statusCode == 429 {
+            throw SpotifyError.rateLimited(retryAfter: spotifyRetryDelay(http, attempt: 0))
+        }
+        if http.statusCode >= 500 {
+            throw SpotifyError.network("Spotify's login service answered with HTTP \(http.statusCode).")
+        }
         guard (200...299).contains(http.statusCode) else {
             let detail = Self.tokenErrorMessage(from: data)
             throw AuthError.tokenExchangeFailed(
@@ -441,7 +455,7 @@ final class SpotifyAuth: @unchecked Sendable {
         do {
             try store.saveThrowing(tokens)
             if marksAuthorizationCurrent {
-                settings.authorizationVersion = Settings.currentAuthorizationVersion
+                settings.authorizationVersion = Settings.grantedAuthorizationVersion
             }
         } catch {
             throw AuthError.tokenStorageFailed(error.localizedDescription)

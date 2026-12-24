@@ -7,10 +7,60 @@ protocol LyricsEngineDelegate: AnyObject {
     func engineDidChangeCurrentLine(_ index: Int?)
     func engineDidUpdateUpNext(_ upNext: UpNext?)   // queue preview changed
     func engineDidUpdateState(_ state: LyricsEngineState)
+    /// Play state, position, device, shuffle, repeat or liked state changed.
+    func engineDidUpdatePlayback()
 }
 
 extension LyricsEngineDelegate {
     func engineDidUpdateState(_ state: LyricsEngineState) {}
+    func engineDidUpdatePlayback() {}
+}
+
+/// Changes the user just made that Spotify may not report back yet. A poll that
+/// lands within the grace period keeps these values instead of flicking the
+/// controls back to the old state for a moment.
+struct PendingPlayback: Equatable {
+    static let gracePeriod: TimeInterval = 3
+
+    var trackId: String
+    var expires: TimeInterval
+    var isPlaying: Bool?
+    var seek: (positionMs: Int, at: TimeInterval)?
+    var shuffle: Bool?
+    var repeatMode: RepeatMode?
+    var volume: Int?
+
+    static func == (a: Self, b: Self) -> Bool {
+        a.trackId == b.trackId && a.expires == b.expires && a.isPlaying == b.isPlaying
+            && a.seek?.positionMs == b.seek?.positionMs && a.seek?.at == b.seek?.at
+            && a.shuffle == b.shuffle && a.repeatMode == b.repeatMode && a.volume == b.volume
+    }
+
+    /// Overlays the still-unconfirmed changes on a fresh server snapshot.
+    /// `local` is what the UI shows right now.
+    func reconcile(_ server: NowPlaying, local: NowPlaying?, now: TimeInterval) -> NowPlaying {
+        guard now < expires, server.trackId == trackId else { return server }
+        var result = server
+        if let isPlaying, server.isPlaying != isPlaying {
+            result.isPlaying = isPlaying
+            if let local {
+                result.progressMs = local.position(at: now)
+                result.capturedAt = now
+            }
+        }
+        if let seek {
+            let expected = seek.positionMs
+                + (result.isPlaying ? Int((now - seek.at) * 1000) : 0)
+            if abs(result.position(at: now) - expected) > 1_500 {
+                result.progressMs = expected
+                result.capturedAt = now
+            }
+        }
+        if let shuffle { result.shuffle = shuffle }
+        if let repeatMode { result.repeatMode = repeatMode }
+        if let volume { result.device?.volumePercent = volume }
+        return result
+    }
 }
 
 /// A lightweight preview of the next track in the playback queue.
@@ -43,15 +93,33 @@ final class LyricsEngine {
     /// Lyric timing offset for the *current* track (ms), loaded from / saved to
     /// the store per song. Positive = show lyrics earlier.
     private(set) var currentOffsetMs = 0
-    var effectiveOffsetMs: Int { Settings.shared.globalOffsetMs + currentOffsetMs }
+    /// Correction found by auto-sync. Not saved with the song.
+    private(set) var autoOffsetMs = 0
+    var effectiveOffsetMs: Int { Settings.shared.globalOffsetMs + currentOffsetMs + autoOffsetMs }
     /// The next track in the Spotify queue, for the popover's "Up next" preview.
     private(set) var upNext: UpNext?
+    private(set) var queue: [SpotifyClient.QueuedTrack] = []
+    /// Whether the current track is in Liked Songs; nil while unknown.
+    private(set) var isLiked: Bool?
 
+    private var pending: PendingPlayback?
+    private var likedTask: Task<Void, Never>?
+    private var settleTask: Task<Void, Never>?
+    private var lastEndOfTrackPoll: TimeInterval = 0
+    private var nothingSince: TimeInterval?
+    private let nothingGrace: TimeInterval = 1.5
+    /// Keeps a reported problem on screen although polling still succeeds.
+    private var problemHeldUntil: TimeInterval = 0
+    private let problemHoldTime: TimeInterval = 6
     private var pollTimer: Timer?
     private var tickTimer: Timer?
+    private var lineTimer: Timer?
     private var lyricsFetchTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
     private var fetchGeneration = 0
+    private var lyricsRetryAt: TimeInterval?
+    private var lyricsRetryDelay: TimeInterval = 15
+    private var libraryProblemShown = false
     private var lastStatusText = ""
     private var running = false
     private var inFlightPrefetch: Set<String> = []
@@ -96,10 +164,16 @@ final class LyricsEngine {
         prefetchTask = nil
         inFlightPrefetch.removeAll()
         invalidateTimers()
+        likedTask?.cancel()
+        settleTask?.cancel()
+        pending = nil
+        isLiked = nil
         nowPlaying = nil
+        nothingSince = nil
         candidates = []
         currentLineIndex = nil
         upNext = nil
+        queue = []
         state = .stopped
     }
 
@@ -156,6 +230,7 @@ final class LyricsEngine {
     private func invalidateTimers() {
         pollTimer?.invalidate(); pollTimer = nil
         tickTimer?.invalidate(); tickTimer = nil
+        lineTimer?.invalidate(); lineTimer = nil
     }
 
     // MARK: Polling
@@ -177,10 +252,10 @@ final class LyricsEngine {
 
     private func performPoll(generation: Int) async {
         do {
-            let np = try await client.currentlyPlaying()
+            let playback = try await client.currentlyPlaying()
             guard running, generation == lifecycleGeneration else { return }
             lastSuccessfulPollAt = Date()
-            apply(np)
+            apply(playback.track, playsOther: playback.playsOther)
         } catch let e as AuthError {
             guard running, generation == lifecycleGeneration else { return }
             AppLog.auth.error("Playback authorization failed: \(String(describing: e), privacy: .private)")
@@ -192,14 +267,43 @@ final class LyricsEngine {
             AppLog.playback.error("Playback poll failed: \(String(describing: error), privacy: .private)")
             let issue = UserFacingIssue.from(error)
             state = .stale(lastUpdated: lastSuccessfulPollAt, issue: issue)
-            setStatus("⚠︎ \(issue.title) · retrying…")
+            // Lyrics keep running on the extrapolated position, so a problem is
+            // shown beside the line instead of replacing it.
+            if nowPlaying == nil { setStatus("⚠︎ \(issue.title) · retrying…") }
         }
     }
 
-    private func apply(_ np: NowPlaying?) {
+    private func apply(_ snapshot: NowPlaying?, playsOther: Bool = false) {
         guard running else { return }
+        let uptime = ProcessInfo.processInfo.systemUptime
+        if let deadline = pending?.expires, uptime >= deadline { pending = nil }
+        if snapshot == nil, nowPlaying != nil, !isSuspended {
+            // Spotify can briefly report nothing between songs. Believe it when
+            // it says so twice, instead of collapsing the menu bar item.
+            let since = nothingSince ?? uptime
+            nothingSince = since
+            if uptime - since < nothingGrace {
+                DispatchQueue.main.asyncAfter(deadline: .now() + nothingGrace) { [weak self] in
+                    MainActor.assumeIsolated {
+                        if self?.nothingSince != nil { self?.nudge() }
+                    }
+                }
+                return
+            }
+        }
+        nothingSince = nil
+        let np = snapshot.map { server -> NowPlaying in
+            if let pending { return pending.reconcile(server, local: nowPlaying, now: uptime) }
+            guard let local = nowPlaying, local.trackId == server.trackId,
+                  local.isPlaying, server.isPlaying else { return server }
+            var smoothed = server
+            smoothed.progressMs = LyricsTiming.smoothedPosition(
+                server: server.position(at: uptime), local: local.position(at: uptime))
+            smoothed.capturedAt = uptime
+            return smoothed
+        }
         // Idle tracking → auto-suspend after `idleLimit` of no active playback.
-        let playing = (np?.isPlaying == true)
+        let playing = np?.isPlaying == true || playsOther
         if playing {
             if isSuspended {
                 isSuspended = false
@@ -227,6 +331,8 @@ final class LyricsEngine {
             nowPlaying = nil
             candidates = []
             currentLineIndex = nil
+            isLiked = nil
+            queue = []
             updateUpNext(from: nil)
             state = .idle
             setStatus("♪ lyrbar — nothing playing")
@@ -236,22 +342,50 @@ final class LyricsEngine {
         let trackChanged = (np.trackId != nowPlaying?.trackId)
         nowPlaying = np
         if trackChanged {
+            lyricsRetryAt = nil
+            lyricsRetryDelay = 15
             candidates = []
             candidateIndex = 0
             currentLineIndex = nil
+            problemHeldUntil = 0
             upNext = nil   // refreshed by the next queue read; avoid showing a stale entry
+            if queue.first?.id == np.trackId { queue.removeFirst() }
+            pending = nil
+            refreshLiked(for: np.trackId)
             state = .loadingLyrics(track: np.title)
             setStatus("♪ \(np.title) — \(np.artist)")
             delegate?.engineDidLoadLyrics()
             fetchLyrics(for: np)
         }
-        if !trackChanged, !isLoadingLyrics {
+        if !trackChanged, !isLoadingLyrics, uptime >= problemHeldUntil {
             state = np.isPlaying ? .playing(track: np.title) : .paused(track: np.title)
         }
+        if !trackChanged, let retryAt = lyricsRetryAt, uptime >= retryAt, !isLoadingLyrics {
+            fetchLyrics(for: np)
+        }
         tick()
+        delegate?.engineDidUpdatePlayback()
     }
 
     // MARK: Lyrics fetch (store-backed)
+
+    /// The providers could not be reached for the current song. Tried again
+    /// while it plays, less and less often.
+    var lyricsLookupFailed: Bool { lyricsRetryAt != nil }
+
+    private func scheduleLyricsRetry() {
+        lyricsRetryAt = ProcessInfo.processInfo.systemUptime + lyricsRetryDelay
+        lyricsRetryDelay = min(300, lyricsRetryDelay * 2)
+    }
+
+    /// The library only saves work. Lyrics must not depend on it, so a problem
+    /// with it is shown once and the lookup goes on without it.
+    private func noteLibraryProblem(_ error: Error) {
+        AppLog.lyrics.error("Lyrics library: \(String(describing: error), privacy: .private)")
+        guard !libraryProblemShown else { return }
+        libraryProblemShown = true
+        report(error)
+    }
 
     private func fetchLyrics(for np: NowPlaying, force: Bool = false) {
         lyricsFetchTask?.cancel()
@@ -264,9 +398,9 @@ final class LyricsEngine {
             currentOffsetMs = try store.offsetReportingErrors(np.trackId)
         } catch {
             currentOffsetMs = 0
-            failLyricsLoad(error)
-            return
+            noteLibraryProblem(error)
         }
+        lyricsRetryAt = nil
 
         if !force {
             do {
@@ -300,8 +434,7 @@ final class LyricsEngine {
                     return
                 }
             } catch {
-                failLyricsLoad(error)
-                return
+                noteLibraryProblem(error)
             }
         }
 
@@ -312,26 +445,14 @@ final class LyricsEngine {
         delegate?.engineDidLoadLyrics()
 
         lyricsFetchTask = Task {
-            let excluded: Set<String>
-            do {
-                excluded = try store.rejectedReportingErrors(np.trackId)
-            } catch {
-                failLyricsLoad(error)
-                return
-            }
+            let excluded = (try? store.rejectedReportingErrors(np.trackId)) ?? []
             for await update in LyricsService.progressive(
                 query, kind: kind, excludingFingerprints: excluded
             ) {
                 guard !Task.isCancelled, running, gen == fetchGeneration,
                       nowPlaying?.trackId == np.trackId else { return }
 
-                let rejected: Set<String>
-                do {
-                    rejected = try store.rejectedReportingErrors(np.trackId)
-                } catch {
-                    failLyricsLoad(error)
-                    return
-                }
+                let rejected = (try? store.rejectedReportingErrors(np.trackId)) ?? []
                 let results = update.candidates.filter {
                     !$0.isRejected(by: rejected)
                 }
@@ -351,8 +472,9 @@ final class LyricsEngine {
                 isLoadingLyrics = false
 
                 // Only cache an empty result when providers answered normally;
-                // an outage must remain retryable instead of becoming a miss.
-                if update.error == nil || !results.isEmpty {
+                // an outage must remain retryable instead of becoming a miss, and
+                // its fallback result must not become the permanent choice.
+                if update.error == nil {
                     do {
                         try store.upsertReportingErrors(trackId: np.trackId,
                                                         query: query,
@@ -360,11 +482,11 @@ final class LyricsEngine {
                                                         selected: 0,
                                                         provider: kind)
                     } catch {
-                        report(error)
-                        return
+                        noteLibraryProblem(error)
                     }
                 }
 
+                if update.error != nil, results.isEmpty { scheduleLyricsRetry() }
                 if let error = update.error, results.isEmpty {
                     report(error)
                 } else {
@@ -377,23 +499,14 @@ final class LyricsEngine {
         }
     }
 
-    private func failLyricsLoad(_ error: Error) {
-        isLoadingLyrics = false
-        candidates = []
-        candidateIndex = 0
-        currentLineIndex = nil
-        delegate?.engineDidLoadLyrics()
-        report(error)
-    }
-
     private func prefetchUpcoming(kind: LyricsProviderKind) {
         prefetchTask?.cancel()
         inFlightPrefetch.removeAll()
         prefetchTask = Task {
-            let upcoming = (try? await client.upcoming(limit: 3)) ?? []
+            let queued = try? await client.upcoming(limit: Self.queueLimit)
             guard !Task.isCancelled, running else { return }
-            updateUpNext(from: upcoming.first)
-            for track in upcoming {
+            applyQueue(queued ?? [])
+            for track in (queued ?? []).prefix(3) {
                 guard !inFlightPrefetch.contains(track.id) else { continue }
                 let shouldFetch: Bool
                 do {
@@ -433,6 +546,113 @@ final class LyricsEngine {
         }
     }
 
+    private static let queueLimit = 20
+
+    private func applyQueue(_ tracks: [SpotifyClient.QueuedTrack]) {
+        queue = tracks
+        updateUpNext(from: tracks.first)
+        delegate?.engineDidUpdatePlayback()
+    }
+
+    /// Re-reads the queue, e.g. when the user opens it.
+    func refreshQueue() {
+        guard running, nowPlaying != nil else { return }
+        let generation = lifecycleGeneration
+        Task {
+            guard let tracks = try? await client.upcoming(limit: Self.queueLimit),
+                  generation == lifecycleGeneration, nowPlaying != nil else { return }
+            applyQueue(tracks)
+        }
+    }
+
+    // MARK: Liked Songs
+
+    private func refreshLiked(for trackId: String) {
+        likedTask?.cancel()
+        isLiked = nil
+        likedTask = Task {
+            // An unknown state only dims the heart; it is not worth an error.
+            guard let liked = try? await client.isLiked(trackId),
+                  !Task.isCancelled, nowPlaying?.trackId == trackId else { return }
+            isLiked = liked
+            delegate?.engineDidUpdatePlayback()
+        }
+    }
+
+    func setLikedLocally(_ liked: Bool, trackId: String) {
+        guard nowPlaying?.trackId == trackId else { return }
+        likedTask?.cancel()
+        isLiked = liked
+        delegate?.engineDidUpdatePlayback()
+    }
+
+    // MARK: Immediate feedback
+
+    /// Shows a user's change at once and protects it from polls that were
+    /// answered before Spotify caught up.
+    private func expect(_ change: (inout NowPlaying, inout PendingPlayback, TimeInterval) -> Void) {
+        guard var np = nowPlaying else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        var next = pending ?? PendingPlayback(trackId: np.trackId, expires: 0)
+        next.expires = now + PendingPlayback.gracePeriod
+        change(&np, &next, now)
+        pending = next
+        nowPlaying = np
+        if !isLoadingLyrics, !state.isProblem {
+            state = np.isPlaying ? .playing(track: np.title) : .paused(track: np.title)
+        }
+        tick()
+        delegate?.engineDidUpdatePlayback()
+    }
+
+    func expectPlaying(_ playing: Bool) {
+        expect { np, pending, now in
+            np.progressMs = np.position(at: now)
+            np.capturedAt = now
+            np.isPlaying = playing
+            pending.isPlaying = playing
+        }
+    }
+
+    func expectSeek(to milliseconds: Int) {
+        expect { np, pending, now in
+            np.progressMs = min(max(0, milliseconds), np.durationMs)
+            np.capturedAt = now
+            pending.seek = (np.progressMs, now)
+        }
+    }
+
+    func expectShuffle(_ enabled: Bool) {
+        expect { np, pending, _ in np.shuffle = enabled; pending.shuffle = enabled }
+    }
+
+    func expectRepeat(_ mode: RepeatMode) {
+        expect { np, pending, _ in np.repeatMode = mode; pending.repeatMode = mode }
+    }
+
+    func expectVolume(_ percent: Int) {
+        expect { np, pending, _ in np.device?.volumePercent = percent; pending.volume = percent }
+    }
+
+    /// A command failed: drop the assumptions and show the server's truth.
+    func discardExpectations() {
+        pending = nil
+        nudge()
+    }
+
+    /// Spotify answers a command before its own state reflects it, so check
+    /// shortly after and once more instead of immediately.
+    func settle() {
+        settleTask?.cancel()
+        settleTask = Task {
+            for delay in [350, 1_100] as [UInt64] {
+                try? await Task.sleep(nanoseconds: delay * 1_000_000)
+                guard !Task.isCancelled else { return }
+                await poll()
+            }
+        }
+    }
+
     private func updateUpNext(from track: SpotifyClient.QueuedTrack?) {
         let next = track.map { UpNext(title: $0.query.title, artist: $0.query.artist) }
         guard next != upNext else { return }
@@ -445,35 +665,31 @@ final class LyricsEngine {
     /// Estimated playback position in ms, including the user offset.
     func position() -> Int {
         guard let np = nowPlaying else { return 0 }
-        var pos = np.progressMs
-        if np.isPlaying {
-            let elapsed = (ProcessInfo.processInfo.systemUptime - np.capturedAt) * 1000.0
-            pos += Int(elapsed)
-        }
-        return pos + effectiveOffsetMs
+        return np.position(at: ProcessInfo.processInfo.systemUptime) + effectiveOffsetMs
     }
 
     /// True playback position (no lyric offset) — for the transport/progress UI.
     func playbackPosition() -> Int { position() - effectiveOffsetMs }
 
-    /// Current lyric line's display window in the same timeline as `position()`.
-    /// The UI uses this to pace overflow scrolling without owning lyric timing.
+    /// How long the current line is on display, in the same timeline as
+    /// `position()`. Paces the panning in the menu bar.
     func currentLineDisplayWindow() -> (startMs: Int, endMs: Int)? {
-        guard
-            let np = nowPlaying,
-            let idx = currentLineIndex,
-            lines.indices.contains(idx)
-        else { return nil }
+        currentLineWindow { LyricsTiming.displayStart(
+            of: $0, in: lines, leadMs: Settings.shared.lyricLeadMs) }
+    }
 
-        let startMs = lines[idx].timeMs
-        let endMs: Int
-        if lines.indices.contains(idx + 1) {
-            endMs = lines[idx + 1].timeMs
-        } else {
-            endMs = np.durationMs + effectiveOffsetMs
-        }
-        guard endMs > startMs else { return nil }
-        return (startMs, endMs)
+    /// From when the current line is sung. This starts after it is displayed.
+    func currentLineSingingWindow() -> (startMs: Int, endMs: Int)? {
+        currentLineWindow { lines[$0].timeMs }
+    }
+
+    private func currentLineWindow(start: (Int) -> Int) -> (startMs: Int, endMs: Int)? {
+        guard let np = nowPlaying, let idx = currentLineIndex,
+              lines.indices.contains(idx) else { return nil }
+        let startMs = start(idx)
+        let endMs = lines.indices.contains(idx + 1)
+            ? start(idx + 1) : np.durationMs + effectiveOffsetMs
+        return endMs > startMs ? (startMs, endMs) : nil
     }
 
     /// Force an immediate poll (e.g. right after a transport command) so the UI
@@ -483,8 +699,16 @@ final class LyricsEngine {
     /// Re-render the current status after a temporary activity such as a
     /// library import finishes, without waiting for the next poll.
     func refreshPresentation() {
+        lastStatusText = ""   // something else may have been shown meanwhile
         tick()
         delegate?.engineDidUpdateState(state)
+    }
+
+    /// The user moved on, so a previous action's failure no longer matters.
+    func clearReportedProblem() {
+        problemHeldUntil = 0
+        guard state.isProblem, !isLoadingLyrics, let np = nowPlaying else { return }
+        state = np.isPlaying ? .playing(track: np.title) : .paused(track: np.title)
     }
 
     /// Presents an actionable, typed failure in both the menu bar and popover.
@@ -492,17 +716,19 @@ final class LyricsEngine {
     func report(_ error: Error) {
         guard !(error is CancellationError) else { return }
         let issue = UserFacingIssue.from(error)
+        problemHeldUntil = ProcessInfo.processInfo.systemUptime + problemHoldTime
         if nowPlaying == nil || issue.category == .authentication {
             state = .failed(issue)
         } else {
             state = .stale(lastUpdated: lastSuccessfulPollAt, issue: issue)
         }
-        setStatus("⚠︎ \(issue.title)")
+        if nowPlaying == nil { setStatus("⚠︎ \(issue.title)") }
     }
 
     private func tick() {
         guard let np = nowPlaying else { return }
         let lines = self.lines
+        pollAtEndOfTrack(np)
 
         guard !lines.isEmpty else {
             if isLoadingLyrics {
@@ -516,21 +742,55 @@ final class LyricsEngine {
         }
 
         let pos = position()
-        let idx = LyricsTiming.currentLineIndex(at: pos, in: lines)
-        if idx != currentLineIndex {
+        let leadMs = Settings.shared.lyricLeadMs
+        let idx = LyricsTiming.steadyLineIndex(
+            LyricsTiming.displayLineIndex(at: pos, in: lines, leadMs: leadMs),
+            current: currentLineIndex, at: pos, in: lines, leadMs: leadMs)
+        if np.isPlaying { scheduleLineChange(after: idx, from: pos, leadMs: leadMs) }
+        let lineChanged = idx != currentLineIndex
+        if lineChanged {
             currentLineIndex = idx
             delegate?.engineDidChangeCurrentLine(idx)
         }
         if let idx, lines.indices.contains(idx) {
             let text = lines[idx].text.isEmpty ? "♪" : lines[idx].text
-            setStatus(text)
+            // Consecutive lines can share the same words; each one still has to
+            // restart the menu bar's panning.
+            setStatus(text, force: lineChanged)
         } else {
             setStatus("♪ \(np.title)")   // before the first lyric line
         }
     }
 
-    private func setStatus(_ text: String) {
-        guard text != lastStatusText else { return }
+    /// The regular tick would notice a new line up to 0.2 seconds late.
+    private func scheduleLineChange(after index: Int?, from position: Int, leadMs: Int) {
+        lineTimer?.invalidate()
+        lineTimer = nil
+        let next = (index ?? -1) + 1
+        guard running, lines.indices.contains(next) else { return }
+        let wait = Double(LyricsTiming.displayStart(of: next, in: lines, leadMs: leadMs) - position) / 1000
+        guard wait > 0, wait < activeTickInterval else { return }
+        let timer = Timer(timeInterval: wait + 0.002, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        timer.tolerance = 0
+        RunLoop.main.add(timer, forMode: .common)
+        lineTimer = timer
+    }
+
+    /// The regular poll can be seconds away when a song runs out, so ask as
+    /// soon as the extrapolated position passes the end.
+    private func pollAtEndOfTrack(_ np: NowPlaying) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard running, np.isPlaying, np.durationMs > 0,
+              np.position(at: now) >= np.durationMs + 250,
+              now - lastEndOfTrackPoll > 1.2 else { return }
+        lastEndOfTrackPoll = now
+        nudge()
+    }
+
+    private func setStatus(_ text: String, force: Bool = false) {
+        guard force || text != lastStatusText else { return }
         lastStatusText = text
         delegate?.engineDidUpdateStatusText(text)
     }
@@ -541,6 +801,15 @@ final class LyricsEngine {
     func cycleCandidate() {
         guard candidates.count > 1 else { return }
         _ = selectCandidate(at: (candidateIndex + 1) % candidates.count)
+    }
+
+    /// Selects a match by identity. The song or the order of the matches may
+    /// have changed since the user was shown the list.
+    @discardableResult
+    func selectCandidate(fingerprint: String, trackID: String) -> Bool {
+        guard nowPlaying?.trackId == trackID,
+              let index = candidates.firstIndex(where: { $0.fingerprint == fingerprint }) else { return false }
+        return selectCandidate(at: index)
     }
 
     /// Selects the exact result chosen in the match picker.
@@ -649,6 +918,12 @@ final class LyricsEngine {
             report(error)
         }
         tick()
+    }
+
+    func setAutoOffset(_ ms: Int) {
+        guard ms != autoOffsetMs else { return }
+        autoOffsetMs = ms
+        if running { tick() }
     }
 
     func setGlobalOffset(_ ms: Int) {
