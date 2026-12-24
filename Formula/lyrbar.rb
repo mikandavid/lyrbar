@@ -2,7 +2,7 @@ class Lyrbar < Formula
   desc "Synced Spotify lyrics in the menu bar"
   homepage "https://github.com/mikandavid/lyrbar"
   url "https://github.com/mikandavid/lyrbar/archive/refs/tags/v1.0.0.tar.gz"
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  sha256 "dc2c2d157b196d536d4e4d5777cc124039e6193ef32b772238d643fa799fa86c"
   license "MIT"
   head "https://github.com/mikandavid/lyrbar.git", branch: "main"
 
