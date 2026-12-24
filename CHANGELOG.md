@@ -2,7 +2,7 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
-## 1.1.0 - 2026-12-24
+## 1.1.0 - 2026-12-25
 
 ### New
 
@@ -17,6 +17,8 @@ Versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- The controls could stop working, and "Check Again" did not help, until you pressed
+  play in Spotify. Lyrbar now reconnects to the device you were listening on.
 - Lyrics that wrap onto a second row could fill in from the bottom row first.
 
 ## 1.0.0 - 2026-12-24

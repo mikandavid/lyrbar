@@ -529,6 +529,10 @@ final class StatusController: NSObject, LyricsEngineDelegate {
                     self.engine.setLikedLocally(!liked, trackId: trackID)
                 }
                 if case .deviceList = action { self.player.showDevices([]) }
+                // Nothing changed, so show it the way it was.
+                if case .playback(.pause, _) = action { self.engine.expectPlaying(true) }
+                if case .playback(.play, _) = action { self.engine.expectPlaying(false) }
+                AppLog.playback.error("Command failed: \(LyricsEngine.logCode(error), privacy: .public)")
                 self.present(error)
                 self.engine.discardExpectations()
             }
@@ -563,7 +567,7 @@ final class StatusController: NSObject, LyricsEngineDelegate {
             || (issue.category == .rateLimited && engine.candidates.isEmpty) {
             engine.reload()
         } else {
-            engine.nudge()
+            engine.searchAgain()
         }
     }
 

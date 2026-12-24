@@ -125,13 +125,13 @@ final class PlaybackTests: XCTestCase {
 
     @MainActor
     func testAWrappedLineFillsFromItsFirstRow() throws {
+        try XCTSkipIf(PlayerTheme.reduceMotion, "nothing fills in then")
         let row = LyricRowView(line: LyricLine(timeMs: 0, text: "a line that is long enough to wrap"),
                                textSize: 23, alignment: .left)
         _ = row.fit(width: 200)
         row.setCurrent(true, distance: 0, browsing: false, animated: false)
         row.setFill(LyricFill(progress: 0.2, duration: 4, isPlaying: false))
         let sweeps = try XCTUnwrap(row.subviews.compactMap { $0.layer?.mask?.sublayers }.first)
-        try XCTSkipIf(PlayerTheme.reduceMotion)
         XCTAssertGreaterThan(sweeps.count, 1)
         XCTAssertEqual(sweeps.map(\.position.y), sweeps.map(\.position.y).sorted())
         XCTAssertEqual(sweeps[0].position.y, 0, accuracy: 1)
@@ -216,6 +216,61 @@ final class PlaybackTests: XCTestCase {
     func testFillDoesNotCrawlThroughAnInstrumentalBreak() {
         XCTAssertLessThan(LyricFill.singingDuration(windowMs: 30_000, characters: 20), 3)
         XCTAssertEqual(LyricFill.singingDuration(windowMs: 2_000, characters: 60), 1.76, accuracy: 0.01)
+    }
+}
+
+final class DeviceFallbackTests: XCTestCase {
+    private typealias Device = SpotifyClient.Device
+    private let mac = Device(id: "mac", name: "Mac", type: "Computer", isActive: false, volumePercent: nil)
+    private let speaker = Device(id: "spk", name: "Kitchen", type: "Speaker", isActive: false, volumePercent: nil)
+    private func last(_ id: String?, _ name: String, _ type: String) -> PlaybackDevice {
+        PlaybackDevice(id: id, name: name, type: type, volumePercent: nil, supportsVolume: false)
+    }
+
+    func testPicksTheKnownDeviceAndNeverGuesses() {
+        let both = [speaker, mac]
+        XCTAssertEqual(SpotifyClient.device(for: last("mac", "Mac", "Computer"), in: both)?.id, "mac")
+        XCTAssertEqual(SpotifyClient.device(for: last("old", "Mac", "Computer"), in: both)?.id, "mac")
+        XCTAssertNil(SpotifyClient.device(for: last("tv", "TV", "TV"), in: both))
+        XCTAssertNil(SpotifyClient.device(for: last("tv", "TV", "TV"), in: [speaker]))
+        XCTAssertNil(SpotifyClient.device(for: nil, in: both))
+        XCTAssertEqual(SpotifyClient.device(for: nil, in: [mac])?.id, "mac")
+    }
+
+    func testRepeatsACommandOnceForTheLastDevice() async throws {
+        for rejection in [SpotifyError.noActiveDevice, .http(404, "Player command failed")] {
+            var sent: [String?] = []
+            try await SpotifyClient.withDeviceFallback(
+                last: last("mac", "Mac", "Computer"), devices: { [speaker, mac] }
+            ) { id in
+                sent.append(id)
+                if id == nil { throw rejection }
+            }
+            XCTAssertEqual(sent, [nil, "mac"])
+        }
+    }
+
+    func testNeverRepeatsACommandThatMayHaveWorked() async {
+        var sent = 0
+        do {
+            try await SpotifyClient.withDeviceFallback(
+                last: last("mac", "Mac", "Computer"), devices: { [mac] }
+            ) { _ in
+                sent += 1
+                throw SpotifyError.network("lost")
+            }
+            XCTFail("must report the failure")
+        } catch {}
+        XCTAssertEqual(sent, 1)
+    }
+
+    func testAPausedSongStaysWhenSpotifyForgetsIt() {
+        var song = NowPlaying(trackId: "1", title: "Song", artist: "Artist", album: "", durationMs: 200_000,
+                              progressMs: 0, isPlaying: false, artworkURL: nil, capturedAt: 0)
+        XCTAssertEqual(LyricsEngine.believable(nil, playsOther: false, local: song), song)
+        XCTAssertNil(LyricsEngine.believable(nil, playsOther: true, local: song))
+        song.isPlaying = true
+        XCTAssertNil(LyricsEngine.believable(nil, playsOther: false, local: song))
     }
 }
 

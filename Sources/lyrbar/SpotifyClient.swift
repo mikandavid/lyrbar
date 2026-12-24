@@ -36,6 +36,30 @@ enum SpotifyError: LocalizedError {
             return "Spotify returned data Lyrbar could not read: \(message)"
         }
     }
+
+    /// Player commands have no other reason to be "not found".
+    var meansNoActiveDevice: Bool {
+        switch self {
+        case .noActiveDevice, .http(404, _): return true
+        default: return false
+        }
+    }
+
+    /// For the log: what went wrong, without anything personal.
+    var logCode: String {
+        switch self {
+        case .http(let status, _): return "http \(status)"
+        case .invalidResponse: return "invalid response"
+        case .network: return "network"
+        case .unauthorized: return "unauthorized"
+        case .forbidden: return "forbidden"
+        case .premiumRequired: return "premium required"
+        case .quotaExceeded: return "quota exceeded"
+        case .noActiveDevice: return "no active device"
+        case .rateLimited: return "rate limited"
+        case .decoding: return "decoding"
+        }
+    }
 }
 
 actor SpotifyRateGate {
@@ -65,6 +89,15 @@ actor SpotifyRateGate {
 final class SpotifyClient {
     private let auth: SpotifyAuth
     init(auth: SpotifyAuth) { self.auth = auth }
+
+    /// Where music was last seen playing. Spotify forgets which device is active
+    /// after a while, although it still knows the device itself.
+    private let lastDevice = LastDevice()
+
+    private actor LastDevice {
+        private(set) var value: PlaybackDevice?
+        func remember(_ device: PlaybackDevice) { value = device }
+    }
 
     private struct APIResponse {
         var data: Data
@@ -190,6 +223,7 @@ final class SpotifyClient {
         let response = try await perform(req, allowing: [204])
         if response.status == 204 { return (nil, false) }
         let track = try Self.nowPlaying(from: response.data, capturedAt: response.answeredAt)
+        if let device = track?.device { await lastDevice.remember(device) }
         return (track, track == nil && Self.isPlaying(response.data))
     }
 
@@ -635,11 +669,57 @@ final class SpotifyClient {
     func previousReportingErrors() async throws { try await playerCommand("previous", method: "POST") }
 
     private func playerCommand(_ path: String, method: String) async throws {
-        var req = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player/\(path)")!)
-        req.httpMethod = method
-        req.setValue("0", forHTTPHeaderField: "Content-Length")
-        req.timeoutInterval = 10
-        _ = try await perform(req)
+        try await Self.withDeviceFallback(
+            last: await lastDevice.value, devices: devicesReportingErrors
+        ) { deviceID in
+            var components = URLComponents(string: "https://api.spotify.com/v1/me/player/\(path)")!
+            if let deviceID {
+                components.queryItems = (components.queryItems ?? []) + [.init(name: "device_id", value: deviceID)]
+            }
+            var req = URLRequest(url: components.url!)
+            req.httpMethod = method
+            req.setValue("0", forHTTPHeaderField: "Content-Length")
+            req.timeoutInterval = 10
+            _ = try await self.perform(req)
+        }
+    }
+
+    /// Sends a command to the active device. If Spotify no longer knows which one
+    /// that is, sends it once more to the device the music was playing on. Spotify
+    /// rejected the first attempt, so nothing can happen twice.
+    static func withDeviceFallback(last: PlaybackDevice?, devices: () async throws -> [Device],
+                                   send: (_ deviceID: String?) async throws -> Void) async throws {
+        do {
+            try await send(nil)
+        } catch let error as SpotifyError where error.meansNoActiveDevice {
+            guard let device = device(for: last, in: try await devices()) else {
+                throw SpotifyError.noActiveDevice
+            }
+            AppLog.playback.notice("No active device; repeating the command for a known one")
+            try await send(device.id)
+        }
+    }
+
+    /// The device that is meant when Spotify does not know. Never a guess between
+    /// several, so music cannot start in the wrong room.
+    static func device(for last: PlaybackDevice?, in devices: [Device]) -> Device? {
+        if let active = devices.first(where: \.isActive) { return active }
+        if let last {
+            if let same = devices.first(where: { $0.id == last.id }) { return same }
+            // Ids change when Spotify restarts; names do not.
+            let namesakes = devices.filter { $0.name == last.name && $0.type == last.type }
+            return namesakes.count == 1 ? namesakes[0] : nil
+        }
+        return devices.count == 1 ? devices[0] : nil
+    }
+
+    /// Makes Spotify notice its own player again. Keeps music playing or paused.
+    func reviveSession() async throws {
+        let devices = try await devicesReportingErrors()
+        guard !devices.contains(where: \.isActive),
+              let device = Self.device(for: await lastDevice.value, in: devices) else { return }
+        AppLog.playback.notice("Reactivating the last device")
+        try await transferPlaybackReportingErrors(to: device.id)
     }
 
     func setShuffle(_ enabled: Bool) async throws {
@@ -748,13 +828,7 @@ final class SpotifyClient {
 
     /// Seeks playback to a position (used by click-to-seek in the popover).
     func seek(toMs ms: Int) async throws {
-        var comps = URLComponents(string: "https://api.spotify.com/v1/me/player/seek")!
-        comps.queryItems = [.init(name: "position_ms", value: String(max(0, ms)))]
-        var req = URLRequest(url: comps.url!)
-        req.httpMethod = "PUT"
-        req.setValue("0", forHTTPHeaderField: "Content-Length")
-        req.timeoutInterval = 10
-        _ = try await perform(req)
+        try await playerCommand("seek?position_ms=\(max(0, ms))", method: "PUT")
     }
 }
 

@@ -264,7 +264,7 @@ final class LyricsEngine {
             setStatus("⚠︎ \(issue.title)")
         } catch {
             guard running, generation == lifecycleGeneration else { return }
-            AppLog.playback.error("Playback poll failed: \(String(describing: error), privacy: .private)")
+            AppLog.playback.error("Playback poll failed: \(Self.logCode(error), privacy: .public)")
             let issue = UserFacingIssue.from(error)
             state = .stale(lastUpdated: lastSuccessfulPollAt, issue: issue)
             // Lyrics keep running on the extrapolated position, so a problem is
@@ -273,10 +273,18 @@ final class LyricsEngine {
         }
     }
 
+    /// Spotify forgets a paused player after a while. The song on display is
+    /// still the one that Play continues, so it stays.
+    nonisolated static func believable(_ server: NowPlaying?, playsOther: Bool, local: NowPlaying?) -> NowPlaying? {
+        if server == nil, !playsOther, let local, !local.isPlaying { return local }
+        return server
+    }
+
     private func apply(_ snapshot: NowPlaying?, playsOther: Bool = false) {
         guard running else { return }
         let uptime = ProcessInfo.processInfo.systemUptime
         if let deadline = pending?.expires, uptime >= deadline { pending = nil }
+        let snapshot = Self.believable(snapshot, playsOther: playsOther, local: nowPlaying)
         if snapshot == nil, nowPlaying != nil, !isSuspended {
             // Spotify can briefly report nothing between songs. Believe it when
             // it says so twice, instead of collapsing the menu bar item.
@@ -695,6 +703,21 @@ final class LyricsEngine {
     /// Force an immediate poll (e.g. right after a transport command) so the UI
     /// reflects the new playback state without waiting for the next tick.
     func nudge() { Task { await poll() } }
+
+    /// "Check Again" while Spotify says that nothing is playing. Asking once more
+    /// gives the same answer if Spotify lost track of its player, so wake that first.
+    func searchAgain() {
+        guard running, nowPlaying == nil else { return nudge() }
+        Task {
+            do { try await client.reviveSession() }
+            catch { AppLog.playback.error("Reactivation failed: \(Self.logCode(error), privacy: .public)") }
+            settle()
+        }
+    }
+
+    nonisolated static func logCode(_ error: Error) -> String {
+        (error as? SpotifyError)?.logCode ?? String(describing: type(of: error))
+    }
 
     /// Re-render the current status after a temporary activity such as a
     /// library import finishes, without waiting for the next poll.
